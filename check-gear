@@ -1,0 +1,2870 @@
+from ppadb.client import Client as AdbClient
+import cv2
+import numpy as np
+import time
+from threading import Thread, Event, Lock
+import os
+import subprocess
+from queue import Queue
+import time
+import random
+import os
+import datetime
+import getpass
+import glob
+from datetime import datetime, timezone
+import json
+import hashlib
+import gc
+from pathlib import Path
+import re
+from typing import Dict, Optional
+import platform
+import socket
+import psutil
+import concurrent.futures
+from colorama import Fore, Style
+import time
+import numpy as np
+import cv2
+class DeviceState:
+    def __init__(self):
+        self.lock = Lock()
+        self.devices_status = {}
+        self.file_queue = Queue()
+        self.processed_files = set()
+        self.original_filenames = {}
+
+device_state = DeviceState()
+
+def sanitize_filename(filename):
+    name, ext = os.path.splitext(filename)
+    number_match = re.search(r'\((\d+)\)', name)
+    number = f"({number_match.group(1)})" if number_match else ""
+    clean_name = re.sub(r'[<>:"/\\|?*]', '', name)
+    return f"{clean_name}{number}{ext}"
+
+def update_file_queue():
+    try:
+        xml_files = [f for f in os.listdir(source_folder) if f.endswith('.xml')]
+        with device_state.lock:
+            for xml_file in xml_files:
+                if xml_file not in device_state.processed_files:
+                    device_state.file_queue.put(xml_file)
+    except Exception as e:
+        print(f"เกิดข้อผิดพลาดในการอัพเดทคิวไฟล์: {e}")
+
+def get_next_backup_id():
+    try:
+        with open('config.json', 'r') as f:
+            config = json.load(f)
+        filename_prefix = config.get('filename_prefix', 'conyfly')
+    except:
+        filename_prefix = 'conyfly'
+    
+    backup_dir = "backup-id"
+    if not os.path.exists(backup_dir):
+        os.makedirs(backup_dir)
+        return 1, filename_prefix
+        
+    existing_files = glob.glob(os.path.join(backup_dir, f"{filename_prefix}-id*_LINE_COCOS_PREF_KEY_*.xml"))
+    
+    if not existing_files:
+        return 1, filename_prefix
+        
+    ids = []
+    for file in existing_files:
+        try:
+            id_part = file.split(f"{filename_prefix}-id")[1].split("_")[0]
+            if id_part.isdigit():
+                ids.append(int(id_part))
+        except:
+            continue
+            
+    if not ids:
+        return 1, filename_prefix
+        
+    return max(ids) + 1, filename_prefix
+
+def get_backup_folder():
+    current_dir = os.path.dirname(os.path.abspath(__file__))
+    backup_path = os.path.join(current_dir, "backup", "backupxml")
+    
+    if not os.path.exists(backup_path):
+        try:
+            os.makedirs(backup_path)
+            print(f"Created backup folder at: {backup_path}")
+        except Exception as e:
+            print(f"Error creating backup folder: {e}")
+    
+    return backup_path
+
+source_folder = get_backup_folder()
+
+def has_xml_files():
+    try:
+        xml_files = [f for f in os.listdir(source_folder) if f.endswith('.xml')]
+        return len(xml_files) > 0
+    except FileNotFoundError:
+        return False
+
+def clear_app(device):
+    try:
+        time.sleep(1)
+        device.shell("am force-stop com.google.android.googlequicksearchbox")
+        print(f"หยุดแอป Google บนอุปกรณ์ {device.serial} สำเร็จ")
+        time.sleep(0.5)
+        device.shell("am force-stop com.android.browser")
+        print(f"หยุดแอป Browser บนอุปกรณ์ {device.serial} สำเร็จ")
+        time.sleep(0.5)
+        device.shell("am force-stop com.linecorp.LGRGS")
+        print(f"หยุดแอป Line Ranger บนอุปกรณ์ {device.serial} สำเร็จ")
+        time.sleep(0.5)
+    except Exception as e:
+        print(f"เกิดข้อผิดพลาดในการหยุดแอปบนอุปกรณ์ {device.serial}: {e}")
+        try:
+            time.sleep(1)
+            device.shell("am force-stop com.linecorp.LGRGS")
+            print(f"พยายามหยุดแอป Line Ranger อีกครั้งบนอุปกรณ์ {device.serial} สำเร็จ")
+        except Exception as retry_error:
+            print(f"ไม่สามารถหยุดแอปในการพยายามครั้งที่สองบนอุปกรณ์ {device.serial}: {retry_error}")
+
+# ADB Functions (ใหม่)
+def start_adb_server():
+    try:
+        kill_existing_adb()
+        result = subprocess.run(["adb", "start-server"], 
+                              stdout=subprocess.PIPE, 
+                              stderr=subprocess.PIPE, 
+                              text=True)
+        
+        if result.returncode == 0:
+            return True
+        else:
+            mumu_adb_path = "C:\\Program Files\\Netease\\MuMuPlayerGlobal-12.0\\shell\\adb.exe"
+            if os.path.exists(mumu_adb_path):
+                result = subprocess.run([mumu_adb_path, "start-server"],
+                                     stdout=subprocess.PIPE,
+                                     stderr=subprocess.PIPE,
+                                     text=True)
+                if result.returncode == 0:
+                    return True
+            return False
+            
+    except Exception:
+        return False
+
+def kill_existing_adb():
+    try:
+        if os.name == 'nt':
+            subprocess.run(["taskkill", "/F", "/IM", "adb.exe"], 
+                         stdout=subprocess.PIPE, 
+                         stderr=subprocess.PIPE)
+        else:
+            subprocess.run(["killall", "adb"], 
+                         stdout=subprocess.PIPE, 
+                         stderr=subprocess.PIPE)
+        time.sleep(0.1)
+    except Exception:
+        pass
+
+def check_adb_available():
+    try:
+        result = subprocess.run(["adb", "version"], 
+                              stdout=subprocess.PIPE, 
+                              stderr=subprocess.PIPE, 
+                              text=True)
+        
+        if result.returncode == 0:
+            if start_adb_server():
+                time.sleep(0.5)
+                return True
+            return False
+
+        mumu_adb_path = "C:\\Program Files\\Netease\\MuMuPlayerGlobal-12.0\\shell\\adb.exe"
+        if os.path.exists(mumu_adb_path):
+            os.environ["PATH"] = os.environ["PATH"] + os.pathsep + os.path.dirname(mumu_adb_path)
+            
+            result = subprocess.run(["adb", "version"], 
+                                 stdout=subprocess.PIPE, 
+                                 stderr=subprocess.PIPE, 
+                                 text=True)
+            
+            if result.returncode == 0:
+                if start_adb_server():
+                    time.sleep(0.5)
+                    return True
+            return False
+
+        return False
+
+    except Exception:
+        return False
+
+def connect_to_mumu():
+    try:
+        subprocess.run(["adb", "kill-server"], capture_output=True, timeout=3)
+        time.sleep(0.1)
+        
+        mumu_path = get_mumu_path()
+        if mumu_path:
+            os.environ["PATH"] = os.environ["PATH"] + os.pathsep + mumu_path
+        
+        subprocess.run(["adb", "start-server"], capture_output=True, timeout=3)
+        time.sleep(0.5)
+
+        all_ports = set()
+        
+        with concurrent.futures.ThreadPoolExecutor() as executor:
+            futures = {
+                "config": executor.submit(scan_mumu_directory),
+                "netstat": executor.submit(scan_ports_from_netstat),
+                "processes": executor.submit(lambda: [port for _, port in find_mumu_processes()]),
+                "active": executor.submit(find_mumu_adb_ports)
+            }
+            
+            for name, future in futures.items():
+                try:
+                    ports = future.result(timeout=5)
+                    if ports:
+                        all_ports.update(ports)
+                except Exception:
+                    pass
+
+        if not all_ports:
+            all_ports.update(scan_all_possible_ports())
+
+        connected_devices = []
+        adb = AdbClient(host="127.0.0.1", port=5037)
+
+        def try_connect_port(port):
+            try:
+                subprocess.run(
+                    ["adb", "connect", f"127.0.0.1:{port}"],
+                    capture_output=True,
+                    timeout=2
+                )
+                device = next(
+                    (d for d in adb.devices() if f"127.0.0.1:{port}" in d.serial),
+                    None
+                )
+                if device:
+                    return device
+            except Exception:
+                pass
+            return None
+
+        with concurrent.futures.ThreadPoolExecutor() as executor:
+            futures = [executor.submit(try_connect_port, port) for port in all_ports]
+            for future in concurrent.futures.as_completed(futures):
+                device = future.result()
+                if device:
+                    connected_devices.append(device)
+
+        if connected_devices:
+            return adb, connected_devices if len(connected_devices) > 1 else connected_devices[0]
+        
+        return None, []
+
+    except Exception:
+        return None, []
+
+def get_mumu_path():
+    possible_paths = [
+        "C:\\Program Files\\Netease\\MuMuPlayerGlobal-12.0\\shell",
+        "F:\\MuMuPlayerGlobal-12.0\\shell",
+        "D:\\MuMuPlayerGlobal-12.0\\shell",
+        "E:\\MuMuPlayerGlobal-12.0\\shell",
+        os.path.join(os.environ.get('LOCALAPPDATA', ''), "Netease\\MuMuPlayerGlobal-12.0\\shell"),
+        os.path.join(os.environ.get('PROGRAMFILES', ''), "Netease\\MuMuPlayerGlobal-12.0\\shell"),
+        os.path.join(os.environ.get('PROGRAMFILES(X86)', ''), "Netease\\MuMuPlayerGlobal-12.0\\shell")
+    ]
+    
+    for path in possible_paths:
+        if os.path.exists(path):
+            return path
+    return None
+
+def scan_mumu_directory():
+    common_paths = [
+        "F:\\MuMuPlayerGlobal-12.0\\shell",
+        "C:\\Program Files\\Netease\\MuMuPlayerGlobal-12.0\\shell",
+        "D:\\MuMuPlayerGlobal-12.0\\shell",
+        "E:\\MuMuPlayerGlobal-12.0\\shell",
+        os.path.join(os.environ.get('LOCALAPPDATA', ''), "Netease\\MuMuPlayerGlobal-12.0\\shell"),
+        os.path.join(os.environ.get('PROGRAMFILES', ''), "Netease\\MuMuPlayerGlobal-12.0\\shell"),
+        os.path.join(os.environ.get('PROGRAMFILES(X86)', ''), "Netease\\MuMuPlayerGlobal-12.0\\shell")
+    ]
+    
+    ports = set()
+    
+    for path in common_paths:
+        if os.path.exists(path):
+            try:
+                config_files = [f for f in os.listdir(path) if f.endswith('.config')]
+                for config_file in config_files:
+                    try:
+                        with open(os.path.join(path, config_file), 'r') as f:
+                            content = f.read()
+                            port_match = re.search(r'adb_port=(\d+)', content)
+                            if port_match:
+                                ports.add(port_match.group(1))
+                    except:
+                        continue
+            except:
+                continue
+    
+    return list(ports)
+
+def scan_ports_from_netstat():
+    try:
+        process = subprocess.run(
+            'netstat -ano', 
+            shell=True, 
+            capture_output=True, 
+            timeout=5
+        )
+        output = process.stdout.decode()
+        
+        ports = []
+        for line in output.split('\n'):
+            if '127.0.0.1' in line and 'LISTENING' in line:
+                match = re.search(r':(\d+)', line)
+                if match:
+                    port = match.group(1)
+                    if 16416 <= int(port) <= 18999:
+                        ports.append(port)
+    except Exception:
+        ports = []
+    return list(set(ports))
+
+def find_mumu_processes():
+    mumu_processes = []
+    try:
+        process_list = subprocess.check_output('tasklist /FI "IMAGENAME eq MuMu*"', shell=True).decode()
+        for line in process_list.split('\n'):
+            if 'MuMu' in line:
+                try:
+                    pid = int(re.search(r'\b(\d+)\b', line).group(1))
+                    cmd = subprocess.check_output(f'wmic process where ProcessId={pid} get CommandLine', shell=True).decode()
+                    port_match = re.search(r'-port (\d+)', cmd)
+                    if port_match:
+                        mumu_processes.append((pid, port_match.group(1)))
+                except:
+                    continue
+    except:
+        pass
+    return mumu_processes
+
+def find_mumu_adb_ports():
+    try:
+        result = subprocess.run(
+            ['adb', 'devices'], 
+            capture_output=True, 
+            text=True,
+            timeout=5
+        )
+        ports = re.findall(r'127\.0\.0\.1:(\d+)', result.stdout)
+        return ports
+    except Exception:
+        return []
+
+def scan_all_possible_ports():
+    all_ports = set()
+    base_ports = [16416, 16448, 16480, 16512, 16544, 16576, 16608, 16640, 16672, 16704]
+    
+    for port in base_ports:
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.settimeout(0.1)
+            result = sock.connect_ex(('127.0.0.1', port))
+            if result == 0:
+                all_ports.add(str(port))
+            sock.close()
+        except:
+            continue
+    
+    try:
+        netstat = subprocess.check_output('netstat -an | findstr "16"', shell=True).decode()
+        for line in netstat.split('\n'):
+            if '127.0.0.1' in line and 'LISTENING' in line:
+                port_match = re.search(r':(\d+)', line)
+                if port_match:
+                    port = port_match.group(1)
+                    if port.isdigit() and 16416 <= int(port) <= 18999:
+                        all_ports.add(port)
+    except:
+        pass
+    
+    return list(all_ports)
+
+def check_mumu_running():
+    try:
+        for proc in psutil.process_iter(['name']):
+            if 'MuMuPlayer' in proc.info['name']:
+                return True
+        return False
+    except Exception:
+        return False
+
+def enable_root(device):
+    try:
+        adb_command = f"adb -s {device.serial} root"
+        result = subprocess.run(adb_command.split(), stdout=subprocess.PIPE, text=True)
+        print(f"เปิดใช้งาน root สำหรับ {device.serial}: {result.stdout.strip()}")
+    except Exception as e:
+        print(f"ไม่สามารถเปิดใช้งาน root สำหรับ {device.serial}: {e}")
+
+def ImgSearchADB(adb_img, find_img_path, threshold=0.95, method=cv2.TM_CCOEFF_NORMED):
+    try:
+        find_img = cv2.imread(find_img_path, cv2.IMREAD_COLOR)
+        if find_img is None:
+            print(f"ไม่สามารถโหลดรูปภาพ {find_img_path}")
+            return []
+        
+        needle_w = find_img.shape[1]
+        needle_h = find_img.shape[0]
+        result = cv2.matchTemplate(adb_img, find_img, method)
+        locations = np.where(result >= threshold)
+        locations = list(zip(*locations[::-1]))
+        rectangles = []
+        for loc in locations:
+            rect = [int(loc[0]), int(loc[1]), needle_w, needle_h]
+            rectangles.append(rect)
+            rectangles.append(rect)
+        rectangles, _ = cv2.groupRectangles(rectangles, groupThreshold=1, eps=1)
+        points = []
+        if len(rectangles):
+            for (x, y, w, h) in rectangles:
+                center_x = x + int(w / 2)
+                center_y = y + int(h / 2)
+                points.append((center_x, center_y))
+        return points
+    except Exception as e:
+        print(f"เกิดข้อผิดพลาดในการค้นหารูปภาพ: {e}")
+        return []
+
+def get_link_config():
+    try:
+        with open('config.json', 'r', encoding='utf-8') as f:
+            config = json.load(f)
+        
+        link_setting = config.get('link', 0)
+        print(f"Link config setting: {link_setting}")
+        
+        return link_setting
+        
+    except Exception as e:
+        print(f"Error loading link config: {e} - using default 0")
+        return 0
+
+def load_link_url():
+    try:
+        link_file_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'link.txt')
+        
+        if os.path.exists(link_file_path):
+            with open(link_file_path, 'r', encoding='utf-8') as f:
+                url = f.read().strip()
+                if url:
+                    print(f"โหลด URL จากไฟล์ link.txt สำเร็จ: {url[:50]}...")
+                    return url
+                else:
+                    print(f"ไฟล์ link.txt ว่างเปล่า - ใช้ URL เริ่มต้น")
+        else:
+            print(f"ไม่พบไฟล์ link.txt - ใช้ URL เริ่มต้น")
+            
+    except Exception as e:
+        print(f"เกิดข้อผิดพลาดในการอ่านไฟล์ link.txt: {e} - ใช้ URL เริ่มต้น")
+    
+    default_url = "https://game-api.line.me/tracking/v1.0/link/LGRGS/TRACKING-LINK-LGRGS-267dea39-c44f-4a89-805d-b41da106b0ad/click?fbclid=IwY2xjawL8HsVleHRuA2FlbQIxMABicmlkETFJd0RWTUx6eHdXdUsyR3ZEAR54csNDu-YoEmcd12fGntcYxQEZSq8b1z2VLoZjMaYn3021EZNeXIQJzXsfNw_aem_Spp05nEXoGcFSpYbMW5rfw"
+    print(f"ใช้ URL เริ่มต้น: {default_url[:50]}...")
+    return default_url
+
+def process_link_sequence(device, adb_img):
+    link_setting = get_link_config()
+    
+    fixling_start_time = None
+    fixling_timeout = 15
+    
+    link_url = load_link_url()
+    
+    def check_fixling_and_handle(device, adb_img):
+        nonlocal fixling_start_time
+        
+        fixling_pos = ImgSearchADB(adb_img, 'img/fixling.png')
+        current_time = time.time()
+        
+        if fixling_pos:
+            if fixling_start_time is None:
+                fixling_start_time = current_time
+                print(f"พบ fixling.png บนอุปกรณ์ {device.serial} - เริ่มนับเวลา {fixling_timeout} วินาที")
+            else:
+                elapsed_time = current_time - fixling_start_time
+                if elapsed_time >= fixling_timeout:
+                    print(f"พบ fixling.png ค้างนานเกิน {fixling_timeout} วินาที บนอุปกรณ์ {device.serial}")
+                    print(f"กำลัง clear app และเริ่มขั้นตอน link ใหม่...")
+                    clear_app(device)
+                    time.sleep(6)
+                    return "restart_link"
+                else:
+                    remaining_time = fixling_timeout - elapsed_time
+                    print(f"fixling.png ค้างมาแล้ว {elapsed_time:.1f} วินาที - เหลือเวลาอีก {remaining_time:.1f} วินาที")
+        else:
+            if fixling_start_time is not None:
+                print(f"ไม่พบ fixling.png แล้ว - รีเซ็ตการนับเวลา")
+                fixling_start_time = None
+        
+        return None
+    
+    if link_setting == 1:
+        print(f"Link setting = 1: ค้นหา link.png ก่อน บนอุปกรณ์ {device.serial}")
+        link_pos = ImgSearchADB(adb_img, 'img/link.png')
+        
+        if link_pos:
+            print(f"พบ 'link.png' บนอุปกรณ์ {device.serial} ที่ตำแหน่ง: {link_pos[0][0]}, {link_pos[0][1]}")
+            device.shell(f"input tap {link_pos[0][0]} {link_pos[0][1]}")
+            time.sleep(1)
+            
+            print(f"หลังจากกด link.png แล้ว กำลังค้นหา link1.png บนอุปกรณ์ {device.serial}")
+            
+            max_wait_time = 30
+            wait_start = time.time()
+            
+            while time.time() - wait_start < max_wait_time:
+                time.sleep(1)
+                cap = device.screencap()
+                image = np.frombuffer(cap, dtype=np.uint8)
+                adb_img_new = cv2.imdecode(image, cv2.IMREAD_COLOR)
+                
+                fixling_result = check_fixling_and_handle(device, adb_img_new)
+                if fixling_result == "restart_link":
+                    return "restart_link"
+                
+                link1_pos = ImgSearchADB(adb_img_new, 'img/link1.png')
+                if link1_pos:
+                    print(f"พบ 'link1.png' บนอุปกรณ์ {device.serial} ที่ตำแหน่ง: {link1_pos[0][0]}, {link1_pos[0][1]}")
+                    device.shell(f"input tap {link1_pos[0][0]} {link1_pos[0][1]}")
+                    time.sleep(1)
+                    print(f"กำลังป้อน URL จากไฟล์ link.txt บนอุปกรณ์ {device.serial}")
+                    device.shell(f'input text "{link_url}"')
+                    time.sleep(15)
+                    device.shell("input keyevent KEYCODE_ENTER")
+                    time.sleep(1)
+                    print(f"ทำงาน link sequence สำเร็จ (link.png -> link1.png) บนอุปกรณ์ {device.serial}")
+                    return True
+            
+            print(f"ไม่พบ link1.png หลังจากรอ {max_wait_time} วินาที บนอุปกรณ์ {device.serial}")
+            return True
+        else:
+            link1_pos = ImgSearchADB(adb_img, 'img/link1.png')
+            if link1_pos:
+                print(f"ไม่พบ link.png แต่พบ 'link1.png' บนอุปกรณ์ {device.serial} ที่ตำแหน่ง: {link1_pos[0][0]}, {link1_pos[0][1]}")
+                device.shell(f"input tap {link1_pos[0][0]} {link1_pos[0][1]}")
+                time.sleep(1)
+                print(f"กำลังป้อน URL จากไฟล์ link.txt บนอุปกรณ์ {device.serial}")
+                device.shell(f'input text "{link_url}"')
+                time.sleep(15)
+                device.shell("input keyevent KEYCODE_ENTER")
+                time.sleep(1)
+                return True
+    else:
+        print(f"Link setting = 0: ใช้ test.png แบบเดิม บนอุปกรณ์ {device.serial}")
+        test_pos = ImgSearchADB(adb_img, 'img/test.png')
+        
+        if test_pos:
+            print(f"พบ 'test.png' บนอุปกรณ์ {device.serial} ที่ตำแหน่ง: {test_pos[0][0]}, {test_pos[0][1]}")
+            device.shell(f"input tap {test_pos[0][0]} {test_pos[0][1]}")
+            time.sleep(1)
+            print(f"กำลังป้อน URL จากไฟล์ link.txt บนอุปกรณ์ {device.serial}")
+            device.shell(f'input text "{link_url}"')
+            time.sleep(15)
+            device.shell("input keyevent KEYCODE_ENTER")
+            time.sleep(1)
+            return True
+    
+    return False
+
+def search_gachaslot_image(device):
+    max_swipes = 2
+    swipe_count = 0
+    
+    print(f"เริ่มค้นหา gachaslot.png บนอุปกรณ์ {device.serial}")
+    
+    while swipe_count <= max_swipes:
+        try:
+            cap = device.screencap()
+            image = np.frombuffer(cap, dtype=np.uint8)
+            adb_img = cv2.imdecode(image, cv2.IMREAD_COLOR)
+            
+            gachaslot_pos = ImgSearchADB(adb_img, 'img/gachaslot.png')
+            if gachaslot_pos:
+                print(f"พบ gachaslot.png ที่ตำแหน่ง: {gachaslot_pos[0]} บนอุปกรณ์ {device.serial}")
+                return gachaslot_pos[0]
+            
+            if swipe_count < max_swipes:
+                print(f"ไม่พบ gachaslot.png - เลื่อนหน้าจอครั้งที่ {swipe_count + 1} บนอุปกรณ์ {device.serial}")
+                device.shell(f"input swipe 824 240 808 109 1000")
+                time.sleep(1)
+                swipe_count += 1
+            else:
+                print(f"ไม่พบ gachaslot.png หลังจากเลื่อน {max_swipes} ครั้ง บนอุปกรณ์ {device.serial}")
+                return None
+                
+        except Exception as e:
+            print(f"เกิดข้อผิดพลาดในการค้นหา gachaslot.png บนอุปกรณ์ {device.serial}: {e}")
+            return None
+    
+    return None
+
+def check_for_heroes(device):
+    try:
+        print(f"กำลังค้นหา hero images บนอุปกรณ์ {device.serial}")
+        cap = device.screencap()
+        image = np.frombuffer(cap, dtype=np.uint8)
+        adb_img = cv2.imdecode(image, cv2.IMREAD_COLOR)
+        
+        hero_images = ['heroo1.png', 'heroo2.png', 'heroo3.png', 'heroo4.png']
+        for hero_img in hero_images:
+            hero_pos = ImgSearchADB(adb_img, f'img/{hero_img}')
+            if hero_pos:
+                print(f"พบ {hero_img} บนอุปกรณ์ {device.serial}")
+                return True
+        return False
+    except Exception as e:
+        print(f"เกิดข้อผิดพลาดในการค้นหา hero images: {e}")
+        return False
+
+class NetworkMonitor:
+    def __init__(self):
+        self.last_check = time.time()
+        self.check_interval = 10
+        
+    def check_network(self, device, adb_img):
+        current_time = time.time()
+        if current_time - self.last_check >= self.check_interval:
+            fixnet_pos = ImgSearchADB(adb_img, 'img/fixnet.png')
+            if fixnet_pos:
+                print(f"พบปัญหาการเชื่อมต่อ (fixnet.png) บนอุปกรณ์ {device.serial}")
+                device.shell(f"input tap {fixnet_pos[0][0]} {fixnet_pos[0][1]}")
+                time.sleep(1)
+                return True
+            self.last_check = current_time
+        return False
+
+
+
+
+def func_7day(device):
+    network_monitor = NetworkMonitor()
+
+    print(f"กำลังตรวจสอบกิจกรรม 7 วันสำหรับอุปกรณ์: {device.serial}")
+    
+    for attempt in range(1):
+        try:
+            print(f"กำลังค้นหา 7day.png (พยายามครั้งที่ {attempt + 1}/1)")
+            cap = device.screencap()
+            image = np.frombuffer(cap, dtype=np.uint8)
+            adb_img = cv2.imdecode(image, cv2.IMREAD_COLOR)
+            if network_monitor.check_network(device, adb_img):
+                continue
+            pos_adb = ImgSearchADB(adb_img, 'img/7day.png')
+            if pos_adb:
+                print(f"พบ '7day.png' ที่ตำแหน่ง: {pos_adb[0][0]}, {pos_adb[0][1]}")
+                device.shell(f"input tap {pos_adb[0][0]} {pos_adb[0][1]}")
+                time.sleep(1)
+                break
+            time.sleep(1)
+        except Exception as e:
+            print(f"เกิดข้อผิดพลาด: {e}")
+            time.sleep(1)
+
+    no_7day1_count = 0
+    max_no_find = 1
+    
+    while True:
+        try:
+            print("กำลังค้นหา 7day1.png...")
+            cap = device.screencap()
+            image = np.frombuffer(cap, dtype=np.uint8)
+            adb_img = cv2.imdecode(image, cv2.IMREAD_COLOR)
+            
+            pos_7day1 = ImgSearchADB(adb_img, 'img/7day1.png')
+            
+            if pos_7day1:
+                print(f"พบ '7day1.png' ที่ตำแหน่ง: {pos_7day1[0][0]}, {pos_7day1[0][1]}")
+                device.shell(f"input tap {pos_7day1[0][0]} {pos_7day1[0][1]}")
+                time.sleep(1)
+                
+                print("กำลังค้นหา ok.png...")
+                cap = device.screencap()
+                image = np.frombuffer(cap, dtype=np.uint8)
+                adb_img = cv2.imdecode(image, cv2.IMREAD_COLOR)
+                
+                pos_ok = ImgSearchADB(adb_img, 'img/ok.png')
+                if pos_ok:
+                    print(f"พบ 'ok.png' ที่ตำแหน่ง: {pos_ok[0][0]}, {pos_ok[0][1]}")
+                    device.shell(f"input tap {pos_ok[0][0]} {pos_ok[0][1]}")
+                    time.sleep(1)
+                
+                no_7day1_count = 0
+            else:
+                print("ไม่พบ 7day1.png")
+                no_7day1_count += 1
+                if no_7day1_count >= max_no_find:
+                    print(f"ไม่พบ 7day1.png ติดต่อกัน {max_no_find} ครั้ง - เริ่มค้นหา 7day2.png")
+                    break
+                time.sleep(1)
+                
+        except Exception as e:
+            print(f"เกิดข้อผิดพลาด: {e}")
+            time.sleep(1)
+
+    for attempt in range(1):
+        try:
+            print(f"กำลังค้นหา 7day2.png (พยายามครั้งที่ {attempt + 1}/1)")
+            cap = device.screencap()
+            image = np.frombuffer(cap, dtype=np.uint8)
+            adb_img = cv2.imdecode(image, cv2.IMREAD_COLOR)
+            
+            pos_7day2 = ImgSearchADB(adb_img, 'img/7day2.png')
+            if pos_7day2:
+                print(f"พบ '7day2.png' ที่ตำแหน่ง: {pos_7day2[0][0]}, {pos_7day2[0][1]}")
+                device.shell(f"input tap {pos_7day2[0][0]} {pos_7day2[0][1]}")
+                time.sleep(1)
+                break
+            time.sleep(1)
+        except Exception as e:
+            print(f"เกิดข้อผิดพลาด: {e}")
+            time.sleep(1)
+
+    for attempt in range(1):
+        try:
+            print(f"กำลังค้นหา event.png (พยายามครั้งที่ {attempt + 1}/1)")
+            cap = device.screencap()
+            image = np.frombuffer(cap, dtype=np.uint8)
+            adb_img = cv2.imdecode(image, cv2.IMREAD_COLOR)
+            
+            pos_event = ImgSearchADB(adb_img, 'img/event.png')
+            if pos_event:
+                print(f"พบ 'event.png' ที่ตำแหน่ง: {pos_event[0][0]}, {pos_event[0][1]}")
+                device.shell(f"input tap {pos_event[0][0]} {pos_event[0][1]}")
+                time.sleep(1)
+                break
+            time.sleep(1)
+        except Exception as e:
+            print(f"เกิดข้อผิดพลาด: {e}")
+            time.sleep(1)
+
+    print(f"ตรวจสอบกิจกรรม 7 วันเสร็จสิ้นสำหรับอุปกรณ์ {device.serial}")
+
+
+
+
+
+def main_box(device):
+    network_monitor = NetworkMonitor()
+
+    print(f"เริ่มลำดับการกดกล่องสำหรับอุปกรณ์: {device.serial}")
+    
+    try:
+        with open('config.json', 'r', encoding='utf-8') as f:
+            config = json.load(f)
+        box_settings = config.get('box_settings', {
+            'first_round': 1,
+            'second_round': 1
+        })
+    except Exception as e:
+        print(f"ไม่สามารถโหลด config.json: {e} - ใช้ค่าเริ่มต้น")
+        box_settings = {
+            'first_round': 1,
+            'second_round': 1
+        }
+
+    def check_first_round_boxes():
+        print(f"กำลังตรวจสอบกล่องรอบแรกสำหรับอุปกรณ์: {device.serial}")
+        image_sequence = ['box1.png', 'box2.png', 'box3.png', 'box4.png', 'box5.png']
+        sequence_index = 0
+        start_time = time.time()
+        timeout = 30
+        
+        while sequence_index < len(image_sequence):
+            try:
+                current_time = time.time()
+                if current_time - start_time > timeout:
+                    print(f"หมดเวลาสำหรับอุปกรณ์ {device.serial} กำลังคลิก event.png")
+                    cap = device.screencap()
+                    image = np.frombuffer(cap, dtype=np.uint8)
+                    adb_img = cv2.imdecode(image, cv2.IMREAD_COLOR)
+                    event_pos = ImgSearchADB(adb_img, 'img/event.png')
+                    if network_monitor.check_network(device, adb_img):
+                        continue
+                    if event_pos:
+                        device.shell(f"input tap {event_pos[0][0]} {event_pos[0][1]}")
+                    return False
+                
+                print(f"กำลังค้นหา {image_sequence[sequence_index]} บนอุปกรณ์ {device.serial}")
+                cap = device.screencap()
+                image = np.frombuffer(cap, dtype=np.uint8)
+                adb_img = cv2.imdecode(image, cv2.IMREAD_COLOR)
+                
+                pos_adb = ImgSearchADB(adb_img, f'img/{image_sequence[sequence_index]}')
+                if pos_adb:
+                    print(f"พบ '{image_sequence[sequence_index]}' บนอุปกรณ์ {device.serial} ที่ตำแหน่ง: {pos_adb[0][0]}, {pos_adb[0][1]}")
+                    device.shell(f"input tap {pos_adb[0][0]} {pos_adb[0][1]}")
+                    sequence_index += 1
+                    time.sleep(1)
+                else:
+                    time.sleep(1)
+                    
+            except Exception as e:
+                print(f"เกิดข้อผิดพลาด: {e}")
+                time.sleep(2)
+        return True
+
+    def check_box1():
+        try:
+            print(f"กำลังค้นหา box1.png บนอุปกรณ์ {device.serial}")
+            cap = device.screencap()
+            image = np.frombuffer(cap, dtype=np.uint8)
+            adb_img = cv2.imdecode(image, cv2.IMREAD_COLOR)
+            
+            pos_adb = ImgSearchADB(adb_img, 'img/box1.png')
+            if pos_adb:
+                print(f"พบ 'box1.png' บนอุปกรณ์ {device.serial} ที่ตำแหน่ง: {pos_adb[0][0]}, {pos_adb[0][1]}")
+                device.shell(f"input tap {pos_adb[0][0]} {pos_adb[0][1]}")
+                time.sleep(1)
+                return True
+            return False
+        except Exception as e:
+            print(f"เกิดข้อผิดพลาด: {e}")
+            time.sleep(2)
+            return False
+
+    def check_accept_and_tap():
+        try:
+            cap = device.screencap()
+            image = np.frombuffer(cap, dtype=np.uint8)
+            adb_img = cv2.imdecode(image, cv2.IMREAD_COLOR)
+            
+            accept_pos = ImgSearchADB(adb_img, 'img/accept.png')
+            
+            if accept_pos:
+                print(f"พบ accept.png บนอุปกรณ์ {device.serial} ที่ตำแหน่ง: {accept_pos[0][0]}, {accept_pos[0][1]}")
+                device.shell(f"input tap {accept_pos[0][0]} {accept_pos[0][1]}")
+                time.sleep(2)
+                
+                for i in range(2):
+                    print(f"กำลังแตะตำแหน่ง 469 352 ครั้งที่ {i+1}")
+                    device.shell("input tap 469 352")
+                    time.sleep(0.5)
+                
+                for i in range(5):
+                    print(f"กำลังแตะตำแหน่ง 504 464 ครั้งที่ {i+1}")
+                    device.shell("input tap 504 464")
+                    time.sleep(0.5)
+                
+                return True
+            else:
+                print("ไม่พบ accept.png - กำลังเลื่อนหน้าจอขึ้น")
+                device.shell(f"input swipe 613 296 616 251 100")
+                time.sleep(1)
+                
+                cap = device.screencap()
+                image = np.frombuffer(cap, dtype=np.uint8)
+                adb_img = cv2.imdecode(image, cv2.IMREAD_COLOR)
+                accept_pos = ImgSearchADB(adb_img, 'img/accept.png')
+                
+                if accept_pos:
+                    print(f"พบ accept.png หลังเลื่อนหน้าจอ ที่ตำแหน่ง: {accept_pos[0][0]}, {accept_pos[0][1]}")
+                    return True
+                
+                return False
+                
+        except Exception as e:
+            print(f"เกิดข้อผิดพลาด: {e}")
+            time.sleep(2)
+            return False
+
+    try:
+        if box_settings.get('first_round', 1):
+            print("เริ่มการทำงานรอบแรก...")
+            if not check_first_round_boxes():
+                return
+            time.sleep(2)
+        else:
+            print("ข้ามการทำงานรอบแรก (ปิดใช้งานใน config)")
+        
+        if box_settings.get('second_round', 1):
+            print("เริ่มการทำงานรอบถัดไป...")
+            no_accept_count = 0
+            
+            while True:
+                check_box1()
+                time.sleep(2)
+                
+                if check_accept_and_tap():
+                    time.sleep(2)
+                    no_accept_count = 0
+                    continue
+                else:
+                    no_accept_count += 1
+                    if no_accept_count >= 3:
+                        print(f"ไม่พบ accept 3 ครั้งติดต่อกัน - จบกระบวนการสำหรับอุปกรณ์ {device.serial}")
+                        return
+                    else:
+                        print(f"ไม่พบ accept ครั้งที่ {no_accept_count}")
+                        continue
+        else:
+            print("ข้ามการทำงานรอบที่สอง (ปิดใช้งานใน config)")
+            
+    except Exception as e:
+        print(f"เกิดข้อผิดพลาดในการทำงาน: {e}")
+        return
+
+
+
+def process_shopgacha(device):
+    network_monitor = NetworkMonitor()
+    print(f"เริ่มกระบวนการ shop gacha สำหรับอุปกรณ์: {device.serial}")
+    
+    # ขั้นตอนที่ 1: ค้นหาและกด event.png (รอ 2 วินาที)
+    print(f"กำลังค้นหา event.png บนอุปกรณ์ {device.serial}")
+    cap = device.screencap()
+    image = np.frombuffer(cap, dtype=np.uint8)
+    adb_img = cv2.imdecode(image, cv2.IMREAD_COLOR)
+    
+    event_pos = ImgSearchADB(adb_img, 'img/event.png')
+    if event_pos and len(event_pos) > 0:
+        print(f"พบและกด event.png บนอุปกรณ์ {device.serial}")
+        device.shell(f"input tap {event_pos[0][0]} {event_pos[0][1]}")
+        time.sleep(2)  # รอ 2 วินาที
+    else:
+        print(f"ไม่พบ event.png - ข้ามไปขั้นตอนถัดไป")
+    
+    # สถานะการทำงาน
+    initial_sequence = ['shopgacha1.png', 'shopgacha2.png']
+    loop_sequence = ['shopgacha3.png', 'shopgacha4.png', 'shopgacha5.png', 'shopgacha6.png']
+    current_initial_step = 0
+    in_loop = False
+    
+    # เพิ่มตัวแปรสำหรับติดตามการกดซ้ำ
+    repeat_counter = {}
+    max_repeats = 2
+    last_clicked_img = None
+    
+    while True:
+        try:
+            cap = device.screencap()
+            image = np.frombuffer(cap, dtype=np.uint8)
+            adb_img = cv2.imdecode(image, cv2.IMREAD_COLOR)
+            
+            if network_monitor.check_network(device, adb_img):
+                continue
+            
+            # ตรวจสอบ shopgachastop.png ก่อนเสมอ
+            shopgachastop_pos = ImgSearchADB(adb_img, 'img/shopgachastop.png')
+            if shopgachastop_pos and len(shopgachastop_pos) > 0:
+                print(f"พบ shopgachastop.png บนอุปกรณ์ {device.serial} - จบการทำงาน")
+                print(f"กำลังทำ backup ไปที่ random-Fail")
+                if backup_failed_game_data(device):
+                    print(f"Backup ไปที่ random-Fail สำเร็จ")
+                else:
+                    print(f"Backup ไปที่ random-Fail ล้มเหลว")
+                return True
+            
+            # ขั้นตอนแรก: ทำตามลำดับ shopgacha1.png -> shopgacha2.png
+            if not in_loop:
+                if current_initial_step < len(initial_sequence):
+                    current_img = initial_sequence[current_initial_step]
+                    pos = ImgSearchADB(adb_img, f'img/{current_img}')
+                    if pos and len(pos) > 0:
+                        print(f"พบและกด {current_img} บนอุปกรณ์ {device.serial}")
+                        device.shell(f"input tap {pos[0][0]} {pos[0][1]}")
+                        current_initial_step += 1
+                        last_clicked_img = current_img
+                        time.sleep(1)
+                        
+                        # ตรวจสอบ shopgachastop.png หลังจากกด
+                        cap = device.screencap()
+                        image = np.frombuffer(cap, dtype=np.uint8)
+                        check_img = cv2.imdecode(image, cv2.IMREAD_COLOR)
+                        if ImgSearchADB(check_img, 'img/shopgachastop.png'):
+                            print(f"พบ shopgachastop.png หลังจากกด {current_img}")
+                            if backup_failed_game_data(device):
+                                print(f"Backup ไปที่ random-Fail สำเร็จ")
+                            return True
+                    continue
+                else:
+                    in_loop = True
+                    last_clicked_img = None  # รีเซ็ตเมื่อเข้าสู่โหมดวนลูป
+            
+            # ขั้นตอนที่สอง: วนลูปตามลำดับ
+            if in_loop:
+                found_any = False
+                for img in loop_sequence:
+                    pos = ImgSearchADB(adb_img, f'img/{img}')
+                    if pos and len(pos) > 0:
+                        # ตรวจสอบการกดซ้ำ
+                        if img == last_clicked_img:
+                            repeat_counter[img] = repeat_counter.get(img, 0) + 1
+                            if repeat_counter[img] >= max_repeats:
+                                print(f"พบ {img} ซ้ำเกิน {max_repeats} ครั้ง - ข้ามไปรูปถัดไป")
+                                continue
+                        else:
+                            repeat_counter[img] = 1
+                        
+                        print(f"พบและกด {img} บนอุปกรณ์ {device.serial}")
+                        device.shell(f"input tap {pos[0][0]} {pos[0][1]}")
+                        last_clicked_img = img
+                        found_any = True
+                        time.sleep(1)
+                        
+                        # ตรวจสอบ shopgachastop.png หลังจากกดแต่ละปุ่ม
+                        cap = device.screencap()
+                        image = np.frombuffer(cap, dtype=np.uint8)
+                        check_img = cv2.imdecode(image, cv2.IMREAD_COLOR)
+                        if ImgSearchADB(check_img, 'img/shopgachastop.png'):
+                            print(f"พบ shopgachastop.png หลังจากกด {img}")
+                            if backup_failed_game_data(device):
+                                print(f"Backup ไปที่ random-Fail สำเร็จ")
+                            return True
+                        break
+                
+                if not found_any:
+                    print(f"ไม่พบปุ่มใดในลำดับการวนลูป - รอ 1 วินาที")
+                    last_clicked_img = None  # รีเซ็ตเมื่อไม่พบปุ่มใด
+                    repeat_counter.clear()  # ล้างตัวนับการกดซ้ำ
+                    time.sleep(1)
+            
+            time.sleep(0.5)
+            
+        except Exception as e:
+            print(f"เกิดข้อผิดพลาดในกระบวนการ shop gacha: {e}")
+            time.sleep(1)
+    
+    return False
+
+
+def process_swap_shop(device):
+    network_monitor = NetworkMonitor()
+
+    print(f"[{datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')}] เริ่ม swap shop - Device: {device.serial}")
+    
+    found_initial_swap_shop = False
+    checked_waitgacha = False
+    running = True
+    first_sequence_position = 0
+    second_sequence_position = 0
+    
+    last_click_position = None
+    last_image_hash = None
+    last_image_time = time.time()
+    
+    stopgacha4_last_seen = None
+    stopgacha4_last_position = None
+
+    gachafix_last_seen = None
+    
+    gacha3_start_time = None
+    gacha3_timeout = 0.1
+    
+    last_gacha1_check = time.time()
+    gacha1_check_interval = 10
+    current_image_start_time = time.time()
+    sequence_timeout = 0.1
+    
+    def check_gacha1(adb_img):
+        try:
+            gacha1_pos = ImgSearchADB(adb_img, 'img/gacha1.png')
+            if gacha1_pos:
+                print(f"[{datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')}] กด gacha1")
+                device.shell(f"input tap {gacha1_pos[0][0]} {gacha1_pos[0][1]}")
+                time.sleep(0.1)
+                return True
+            return False
+        except Exception as e:
+            print(f"[{datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')}] Error gacha1: {e}")
+            return False
+    
+    def check_fixbuggacha(adb_img):
+        try:
+            fixbuggacha_pos = ImgSearchADB(adb_img, 'img/fixbuggacha.png')
+            if fixbuggacha_pos:
+                print(f"[{datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')}] กด fixbuggacha")
+                device.shell(f"input tap {fixbuggacha_pos[0][0]} {fixbuggacha_pos[0][1]}")
+                time.sleep(0.1)
+                return True
+            return False
+        except Exception as e:
+            print(f"[{datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')}] Error fixbuggacha: {e}")
+            return False
+    
+    def check_hero_images(adb_img):
+        hero_mapping = load_hero_mapping()
+        hero_images = ['heroo1.png', 'heroo2.png', 'heroo3.png', 'heroo4.png']
+        for hero_img in hero_images:
+            hero_pos = ImgSearchADB(adb_img, f'img/{hero_img}')
+            if hero_pos:
+                print(f"[{datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')}] พบ {hero_img}")
+                return True
+        return False
+
+    def get_image_hash(adb_img):
+        return hashlib.md5(adb_img.tobytes()).hexdigest()
+
+    def get_channel_position():
+        try:
+            with open('config.json', 'r', encoding='utf-8') as f:
+                config = json.load(f)
+            
+            channels_img_enabled = config.get('channels_img', 0)
+            
+            if channels_img_enabled == 1:
+                return search_gachaslot_image(device)
+            else:
+                selected_channel = config.get('channel', 'ch2')
+                
+                if 'channels' not in config or selected_channel not in config['channels']:
+                    return None
+
+                channel_pos = config['channels'][selected_channel]
+                if not isinstance(channel_pos, list) or len(channel_pos) != 2:
+                    return None
+
+                print(f"[{datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')}] ช่อง: {selected_channel}")
+                    
+                if selected_channel in ['ch4', 'ch5']:
+                    device.shell(f"input swipe 852 316 855 116 600")
+                    time.sleep(0.1)
+
+                return channel_pos
+                
+        except Exception as e:
+            print(f"[{datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')}] Error config: {e}")
+            return None
+
+    cap = device.screencap()
+    image = np.frombuffer(cap, dtype=np.uint8)
+    adb_img = cv2.imdecode(image, cv2.IMREAD_COLOR)
+    event_pos = ImgSearchADB(adb_img, 'img/event.png')
+    if event_pos:
+        print(f"[{datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')}] กด event")
+        device.shell(f"input tap {event_pos[0][0]} {event_pos[0][1]}")
+        last_click_position = event_pos[0]
+        time.sleep(0.1)
+    
+    while running:
+        try:
+            cap = device.screencap()
+            image = np.frombuffer(cap, dtype=np.uint8)
+            adb_img = cv2.imdecode(image, cv2.IMREAD_COLOR)
+            current_time = time.time()
+            
+            if network_monitor.check_network(device, adb_img):
+                continue
+            
+            fixunkown_pos = ImgSearchADB(adb_img, 'img/fixunkown.png')
+            if fixunkown_pos:
+                device.shell(f"input tap 477 349")
+                time.sleep(0.1)
+                continue
+
+            if check_fixbuggacha(adb_img):
+                last_click_position = None
+                continue
+
+            # ตรวจสอบ stopgacha7 ก่อนเสมอ
+            stopgacha7_pos = ImgSearchADB(adb_img, 'img/stopgacha7.png')
+            if stopgacha7_pos:
+                print(f"[{datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')}] พบ stopgacha7 - จบการทำงาน")
+                if not check_hero_images(adb_img):
+                    backup_failed_game_data(device)
+                clear_app(device)
+                time.sleep(0.1)
+                return "complete"
+            
+            gacha3_pos = ImgSearchADB(adb_img, 'img/gacha3.png')
+            if gacha3_pos:
+                if gacha3_start_time is None:
+                    gacha3_start_time = current_time
+                else:
+                    if current_time - gacha3_start_time >= 0.1:
+                        stopgachaok_pos = ImgSearchADB(adb_img, 'img/stopgachaok.png')
+                        if stopgachaok_pos:
+                            device.shell(f"input tap 480 353")
+                            time.sleep(0.1)
+                        gacha3_start_time = None
+            else:
+                gacha3_start_time = None
+                
+            if current_time - last_gacha1_check >= gacha1_check_interval:
+                check_gacha1(adb_img)
+                last_gacha1_check = current_time
+                
+            if check_hero_images(adb_img):
+                print(f"[{datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')}] พบ hero - backup")
+                if backup_game_data(device):
+                    clear_app(device)
+                    time.sleep(0.1)
+                    return "backup_complete"
+                else:
+                    time.sleep(0.1)
+                    continue
+
+            stopgachaok_pos = ImgSearchADB(adb_img, 'img/stopgachaok.png')
+            if stopgachaok_pos:
+                device.shell(f"input tap 480 353")
+                time.sleep(0.1)
+                continue
+
+            # เพิ่มความเร็วในการตรวจจับและแก้ไข stopgacha4
+            stopgacha4_pos = ImgSearchADB(adb_img, 'img/stopgacha4.png')
+            if stopgacha4_pos:
+                print(f"[{datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')}] กด stopgacha4")
+                device.shell(f"input tap {stopgacha4_pos[0][0]} {stopgacha4_pos[0][1]}")
+                # กดซ้ำทันทีถ้าเจอ
+                device.shell(f"input tap {stopgacha4_pos[0][0]} {stopgacha4_pos[0][1]}")
+                stopgacha4_last_position = stopgacha4_pos[0]
+                stopgacha4_last_seen = current_time
+
+            # เพิ่มความเร็วในการตรวจจับและแก้ไข gachafix
+            gachafix_pos = ImgSearchADB(adb_img, 'img/gachafix.png')
+            if gachafix_pos:
+                print(f"[{datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')}] พบ gachafix")
+                stopgacha6_pos = ImgSearchADB(adb_img, 'img/stopgacha6.png')
+                if stopgacha6_pos:
+                    print(f"[{datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')}] กด stopgacha6")
+                    device.shell(f"input tap {stopgacha6_pos[0][0]} {stopgacha6_pos[0][1]}")
+                    # กดซ้ำทันทีถ้าเจอ
+                    device.shell(f"input tap {stopgacha6_pos[0][0]} {stopgacha6_pos[0][1]}")
+                    last_click_position = stopgacha6_pos[0]
+                gachafix_last_seen = current_time
+            
+            current_hash = get_image_hash(adb_img)
+            if current_hash == last_image_hash:
+                if current_time - last_image_time >= 1800:
+                    if last_click_position:
+                        device.shell(f"input tap {last_click_position[0]} {last_click_position[1]}")
+                        time.sleep(0.1)
+                    last_image_time = current_time
+            else:
+                last_image_hash = current_hash
+                last_image_time = current_time
+            
+            for stop_img in ['stopgacha5.png', 'stopgacha7.png', 'stopgacha8.png']:
+                stop_pos = ImgSearchADB(adb_img, f'img/{stop_img}')
+                if stop_pos:
+                    if not check_hero_images(adb_img):
+                        backup_failed_game_data(device)
+                    clear_app(device)
+                    time.sleep(0.1)
+                    return "complete"
+
+            # Modify this section in the process_swap_shop function where it handles the initial swap shop detection
+
+            if not found_initial_swap_shop:
+                swap_shop_pos = ImgSearchADB(adb_img, 'img/gacha.png')
+                if swap_shop_pos:
+                    print(f"[{datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')}] กด gacha")
+                    device.shell(f"input tap {swap_shop_pos[0][0]} {swap_shop_pos[0][1]}")
+                    last_click_position = swap_shop_pos[0]
+                    found_initial_swap_shop = True
+                    
+                    print(f"[{datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')}] เริ่มตรวจสอบ waitgacha และ fixnewgacha")
+                    
+                    # กำหนดเวลาเริ่มต้น
+                    start_time = time.time()
+                    found_waitgacha = False
+                    
+                    # ค้นหา waitgacha และ fixnewgacha
+                    while True:
+                        try:
+                            cap = device.screencap()
+                            image = np.frombuffer(cap, dtype=np.uint8)
+                            check_img = cv2.imdecode(image, cv2.IMREAD_COLOR)
+                            
+                            # ตรวจสอบ waitgacha ก่อน
+                            if not found_waitgacha:
+                                waitgacha_pos = ImgSearchADB(check_img, 'img/waitgacha.png')
+                                if waitgacha_pos:
+                                    print(f"[{datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')}] พบ waitgacha - รอตรวจสอบ fixnewgacha")
+                                    found_waitgacha = True
+                                    start_time = time.time()  # เริ่มนับเวลา 10 วินาทีหลังจากเจอ waitgacha
+                            
+                            # ถ้าเจอ waitgacha แล้ว ให้เริ่มตรวจสอบ fixnewgacha
+                            if found_waitgacha:
+                                fixnewgacha_pos = ImgSearchADB(check_img, 'img/fixnewgacha.png')
+                                if fixnewgacha_pos:
+                                    print(f"[{datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')}] พบ fixnewgacha - กดที่ตำแหน่ง [476, 394]")
+                                    device.shell(f"input tap 476 394")
+                                    checked_waitgacha = True
+                                    break
+                                
+                                # ถ้าเกิน 10 วินาที ให้ออกจาก loop
+                                if time.time() - start_time > 10:
+                                    print(f"[{datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')}] ครบ 10 วินาที - ไม่พบ fixnewgacha")
+                                    checked_waitgacha = True
+                                    break
+                            
+                            time.sleep(0.5)
+                            
+                        except Exception as e:
+                            print(f"[{datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')}] Error checking images: {e}")
+                            continue
+                    
+                    # เมื่อออกจาก loop ให้เรียก get_channel_position
+                    print(f"[{datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')}] เรียก get_channel_position")
+                    channel_pos = get_channel_position()
+                    if channel_pos and len(channel_pos) == 2:
+                        print(f"[{datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')}] กดตำแหน่งช่อง: {channel_pos}")
+                        device.shell(f"input tap {channel_pos[0]} {channel_pos[1]}")
+                        time.sleep(0.1)
+                    
+                    time.sleep(0.1)
+                    continue
+
+
+            if not checked_waitgacha:
+                wait_pos = ImgSearchADB(adb_img, 'img/waitgacha.png')
+                if wait_pos:
+                    checked_waitgacha = True
+                    time.sleep(0.1)
+                    continue
+
+            if first_sequence_position < 3:
+                purchase_sequence = ['stopgacha.png', 'stopgacha1.png', 'stopgacha2.png']
+                current_img = purchase_sequence[first_sequence_position]
+                
+                pos = ImgSearchADB(adb_img, f'img/{current_img}')
+                if pos:
+                    device.shell(f"input tap {pos[0][0]} {pos[0][1]}")
+                    last_click_position = pos[0]
+                    first_sequence_position += 1
+                    time.sleep(0.1)
+                    
+                    if current_img == 'stopgacha2.png':
+                        first_sequence_position = 3
+                    continue
+
+            if first_sequence_position >= 3:
+                second_sequence = ['stopgacha4.png', 'stopgacha6.png', 'stopgacha2.png']
+                current_img = second_sequence[second_sequence_position]
+                
+                if current_time - current_image_start_time >= sequence_timeout:
+                    second_sequence_position = (second_sequence_position + 1) % len(second_sequence)
+                    current_image_start_time = current_time
+                    continue
+                
+                pos = ImgSearchADB(adb_img, f'img/{current_img}')
+                if pos:
+                    device.shell(f"input tap {pos[0][0]} {pos[0][1]}")
+                    last_click_position = pos[0]
+                    second_sequence_position = (second_sequence_position + 1) % len(second_sequence)
+                    current_image_start_time = current_time
+                    time.sleep(0.1)
+
+            if time.time() % 30 < 1:
+                print(f"[{datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')}] Status: {device.serial} - S1:{first_sequence_position}/3, S2:{second_sequence_position}/3")
+
+            if time.time() % 300 < 1:
+                gc.collect()
+            
+        except Exception as e:
+            print(f"[{datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')}] Error: {e}")
+            time.sleep(0.1)
+    
+    return "complete"
+
+
+
+def main_login(device):
+    print(f"เริ่มการล็อกอินสำหรับอุปกรณ์: {device.serial}")
+    
+    stoplogin_count = 0
+    fixbug_timer = None
+    no_image_timer = None
+    fixid_count = 0
+    back_press_mode = False
+    
+    fixling_start_time = None
+    fixling_timeout = 15
+    
+    last_image = None
+    repeat_count = {}
+    max_repeat = 3
+    
+    def check_fixling_and_clear(adb_img):
+        nonlocal fixling_start_time
+        
+        fixling_pos = ImgSearchADB(adb_img, 'img/fixling.png')
+        current_time = time.time()
+        
+        if fixling_pos:
+            if fixling_start_time is None:
+                fixling_start_time = current_time
+                print(f"พบ fixling.png บนอุปกรณ์ {device.serial} - เริ่มนับเวลา {fixling_timeout} วินาที")
+            else:
+                elapsed_time = current_time - fixling_start_time
+                if elapsed_time >= fixling_timeout:
+                    print(f"พบ fixling.png ค้างนานเกิน {fixling_timeout} วินาที บนอุปกรณ์ {device.serial}")
+                    print(f"กำลัง clear app และเริ่มขั้นตอน login ใหม่...")
+                    clear_app(device)
+                    time.sleep(6)
+                    fixling_start_time = None
+                    return True
+                else:
+                    remaining_time = fixling_timeout - elapsed_time
+                    if int(elapsed_time) % 3 == 0:
+                        print(f"fixling.png ค้างมาแล้ว {elapsed_time:.1f} วินาที - เหลือเวลาอีก {remaining_time:.1f} วินาที")
+        else:
+            if fixling_start_time is not None:
+                print(f"ไม่พบ fixling.png แล้ว - รีเซ็ตการนับเวลา")
+                fixling_start_time = None
+        
+        return False
+    
+    while True:
+        try:
+            cap = device.screencap()
+            image = np.frombuffer(cap, dtype=np.uint8)
+            adb_img = cv2.imdecode(image, cv2.IMREAD_COLOR)
+            
+            if check_fixling_and_clear(adb_img):
+                print(f"Restarting login process due to fixling timeout on device {device.serial}")
+                continue
+            
+            found_any_image = False
+            current_image = None
+
+            stoplogin_pos = ImgSearchADB(adb_img, 'img/stoplogin.png')
+            if stoplogin_pos:
+                found_any_image = True
+                stoplogin_count += 1
+                print(f"พบ stoplogin บนอุปกรณ์ {device.serial} - ครั้งที่: {stoplogin_count}")
+                if stoplogin_count >= 1:
+                    print(f"ล็อกอินสำเร็จสำหรับอุปกรณ์ {device.serial}")
+                    return "normal_complete"
+                continue
+
+            alert1_pos = ImgSearchADB(adb_img, 'img/alert1.png')
+            if alert1_pos:
+                found_any_image = True
+                current_image = 'alert1.png'
+                print(f"พบ alert1.png บนอุปกรณ์ {device.serial}")
+                clear_app(device)
+                time.sleep(1)
+                continue
+
+            fixid_pos = ImgSearchADB(adb_img, 'img/fixid.png')
+            if fixid_pos:
+                found_any_image = True
+                current_image = 'fixid.png'
+                fixid_count += 1
+                print(f"พบ fixid บนอุปกรณ์ {device.serial} - ครั้งที่: {fixid_count}")
+                if fixid_count >= 30:
+                    print(f"พบ fixid.png ครบ 3 ครั้งบนอุปกรณ์ {device.serial}")
+                    print(f"กำลังเคลียร์แอปและเริ่มกระบวนการใหม่...")
+                    clear_app(device)
+                    time.sleep(6)
+                    return "restart"
+
+            fixbug_pos = ImgSearchADB(adb_img, 'img/fixbuglogin.png')
+            if fixbug_pos:
+                found_any_image = True
+                current_image = 'fixbuglogin.png'
+                if fixbug_timer is None:
+                    fixbug_timer = time.time()
+                    print(f"พบ fixbuglogin บนอุปกรณ์ {device.serial} เริ่มนับเวลา 30 วินาที")
+                else:
+                    elapsed_time = time.time() - fixbug_timer
+                    if elapsed_time >= 15:
+                        print(f"เจอ fixbuglogin นานเกิน 30 วินาที กำลังเคลียร์แอปบนอุปกรณ์ {device.serial}")
+                        clear_app(device)
+                        time.sleep(6)
+                        fixbug_timer = None
+                    else:
+                        print(f"พบ fixbuglogin บนอุปกรณ์ {device.serial} - เหลือเวลาอีก {30 - elapsed_time:.1f} วินาที")
+            else:
+                fixbug_timer = None
+
+            refresh_pos = ImgSearchADB(adb_img, 'img/refresh.png')
+            if refresh_pos:
+                found_any_image = True
+                current_image = 'refresh.png'
+                
+                if current_image == last_image:
+                    repeat_count['refresh'] = repeat_count.get('refresh', 0) + 1
+                    if repeat_count['refresh'] >= max_repeat:
+                        print(f"พบ refresh.png ซ้ำเกิน {max_repeat} ครั้ง - ข้ามไปตรวจสอบรูปอื่น")
+                        repeat_count['refresh'] = 0
+                        time.sleep(1)
+                        continue
+                else:
+                    repeat_count['refresh'] = 1
+
+                print(f"พบ 'refresh.png' บนอุปกรณ์ {device.serial} ที่ตำแหน่ง: {refresh_pos[0][0]}, {refresh_pos[0][1]}")
+                device.shell(f"input tap {refresh_pos[0][0]} {refresh_pos[0][1]}")
+                time.sleep(1)
+
+                cap = device.screencap()
+                image = np.frombuffer(cap, dtype=np.uint8)
+                check_img = cv2.imdecode(image, cv2.IMREAD_COLOR)
+                
+                check_pos = ImgSearchADB(check_img, 'img/check.png')
+                if check_pos:
+                    print(f"พบ 'check.png' หลังจากกด refresh บนอุปกรณ์ {device.serial}")
+                    device.shell(f"input tap {check_pos[0][0]} {check_pos[0][1]}")
+                    time.sleep(1)
+                no_image_timer = None
+
+            link_result = process_link_sequence(device, adb_img)
+            if link_result == "restart_link":
+                print(f"พบ fixling.png ค้างเกิน 15 วินาที ใน link sequence - เริ่มขั้นตอน link ใหม่บนอุปกรณ์ {device.serial}")
+                found_any_image = True
+                current_image = 'fixling_restart'
+                no_image_timer = None
+            elif link_result:
+                found_any_image = True
+                current_image = 'link_sequence'
+                no_image_timer = None
+
+            event_pos = ImgSearchADB(adb_img, 'img/event.png')
+            if event_pos:
+                found_any_image = True
+                current_image = 'event.png'
+                print(f"พบ 'event.png' บนอุปกรณ์ {device.serial} ที่ตำแหน่ง: {event_pos[0][0]}, {event_pos[0][1]}")
+                device.shell(f"input tap {event_pos[0][0]} {event_pos[0][1]}")
+                no_image_timer = None
+                time.sleep(1)
+                back_press_mode = True
+                
+                back_press_count = 0
+                while back_press_mode:
+                    cap = device.screencap()
+                    image = np.frombuffer(cap, dtype=np.uint8)
+                    check_img = cv2.imdecode(image, cv2.IMREAD_COLOR)
+                    
+                    cancel_pos = ImgSearchADB(check_img, 'img/cancel.png')
+                    if cancel_pos:
+                        print(f"พบ 'cancel.png' หลังจากกด BACK {back_press_count} ครั้ง บนอุปกรณ์ {device.serial}")
+                        device.shell(f"input tap {cancel_pos[0][0]} {cancel_pos[0][1]}")
+                        back_press_mode = False
+                        time.sleep(1)
+                        break
+                    
+                    device.shell("input keyevent KEYCODE_BACK")
+                    back_press_count += 1
+                    print(f"กด BACK ครั้งที่ {back_press_count} บนอุปกรณ์ {device.serial}")
+
+            general_images = [
+                ('ok.png', 'ok'),('fixcak.png', 'fixcak'),('fixnet.png', 'fixnet'),
+                ('fixplay.png', 'fixplay'),('oknet.png', 'oknet'),('fixalerterror1.png','fixalerterror1'),
+                ('check.png', 'check'), ('closeapp.png', 'closeapp'),
+                ('okwhite.png', 'okwhite'), ('fixback.png', 'fixback'),
+                ('fixout.png', 'fixout'), ('fixok.png', 'fixok')
+            ]
+
+            for img_name, img_key in general_images:
+                pos_adb = ImgSearchADB(adb_img, f'img/{img_name}')
+                if pos_adb:
+                    found_any_image = True
+                    current_image = img_name
+                    
+                    if current_image == last_image:
+                        repeat_count[img_key] = repeat_count.get(img_key, 0) + 1
+                        if repeat_count[img_key] >= max_repeat:
+                            print(f"พบ {img_name} ซ้ำเกิน {max_repeat} ครั้ง - ข้ามไปตรวจสอบรูปอื่น")
+                            repeat_count[img_key] = 0
+                            continue
+                    else:
+                        repeat_count[img_key] = 1
+                    
+                    print(f"พบ '{img_name}' บนอุปกรณ์ {device.serial} ที่ตำแหน่ง: {pos_adb[0][0]}, {pos_adb[0][1]}")
+                    device.shell(f"input tap {pos_adb[0][0]} {pos_adb[0][1]}")
+                    no_image_timer = None
+                    time.sleep(1)
+                    break
+
+            last_image = current_image
+
+            if not found_any_image:
+                if no_image_timer is None:
+                    no_image_timer = time.time()
+                    print(f"ไม่พบรูปภาพใดๆ บนอุปกรณ์ {device.serial} เริ่มนับเวลา 240 วินาที")
+                else:
+                    elapsed_time = time.time() - no_image_timer
+                    if elapsed_time >= 800:
+                        print(f"ไม่พบรูปภาพใดๆ นานเกิน 240 วินาที กำลังเคลียร์แอปบนอุปกรณ์ {device.serial}")
+                        clear_app(device)
+                        no_image_timer = None
+                    else:
+                        if int(elapsed_time) % 30 == 0:
+                            print(f"ไม่พบรูปภาพใดๆ บนอุปกรณ์ {device.serial} - เหลือเวลาอีก {800 - elapsed_time:.1f} วินาที")
+            else:
+                no_image_timer = None
+            
+            time.sleep(1)
+            
+        except Exception as e:
+            print(f"เกิดข้อผิดพลาด: {e}")
+            time.sleep(1)
+    
+    return False
+
+
+
+def load_hero_mapping():
+    try:
+        with open('config.json', 'r', encoding='utf-8') as f:
+            config = json.load(f)
+        
+        hero_mapping = config.get('HERO_MAPPING', {})
+        
+        if not hero_mapping:
+            print("ไม่พบการตั้งค่า HERO_MAPPING ใน config.json - ใช้ค่าเริ่มต้น")
+            return {
+                'heroo1.png': 'Denji',
+                'heroo2.png': 'DenjiU',
+                'heroo3.png': 'Power',
+                'heroo4.png': 'PowerU'
+            }
+        
+        converted_mapping = {}
+        for key, value in hero_mapping.items():
+            if key == 'gachahero1':
+                converted_mapping['heroo1.png'] = value
+            elif key == 'gachahero2':
+                converted_mapping['heroo2.png'] = value
+            elif key == 'gachahero3':
+                converted_mapping['heroo3.png'] = value
+            elif key == 'gachahero4':
+                converted_mapping['heroo4.png'] = value
+        
+        print(f"โหลด HERO_MAPPING จาก config.json สำเร็จ: {converted_mapping}")
+        return converted_mapping
+        
+    except FileNotFoundError:
+        print("ไม่พบไฟล์ config.json - ใช้ค่าเริ่มต้น")
+        return {
+            'heroo1.png': 'Denji',
+            'heroo2.png': 'DenjiU',
+            'heroo3.png': 'Power',
+            'heroo4.png': 'PowerU'
+        }
+    except json.JSONDecodeError:
+        print("รูปแบบไฟล์ config.json ไม่ถูกต้อง - ใช้ค่าเริ่มต้น")
+        return {
+            'heroo1.png': 'Denji',
+            'heroo2.png': 'DenjiU',
+            'heroo3.png': 'Power',
+            'heroo4.png': 'PowerU'
+        }
+    except Exception as e:
+        print(f"เกิดข้อผิดพลาดในการโหลด HERO_MAPPING: {e} - ใช้ค่าเริ่มต้น")
+        return {
+            'heroo1.png': 'Denji',
+            'heroo2.png': 'DenjiU',
+            'heroo3.png': 'Power',
+            'heroo4.png': 'PowerU'
+        }
+
+def check_hero_images(adb_img) -> Optional[str]:
+    hero_mapping = load_hero_mapping()
+    
+    hero_images = ['heroo1.png', 'heroo2.png', 'heroo3.png', 'heroo4.png']
+    for hero_img in hero_images:
+        hero_pos = ImgSearchADB(adb_img, f'img/{hero_img}')
+        if hero_pos:
+            hero_name = hero_mapping.get(hero_img, 'unknown')
+            print(f"พบ {hero_img} ({hero_name}) ")
+            filename_prefix = f"heroo{hero_images.index(hero_img) + 1}"
+            return hero_name, filename_prefix
+    return None, None
+
+def backup_game_data(device):
+    try:
+        cap = device.screencap()
+        image = np.frombuffer(cap, dtype=np.uint8)
+        adb_img = cv2.imdecode(image, cv2.IMREAD_COLOR)
+        
+        hero_result = check_hero_images(adb_img)
+        if not hero_result:
+            print(f"ไม่พบ hero images บนอุปกรณ์ {device.serial}")
+            return False
+            
+        hero_name, filename_prefix = hero_result
+
+        original_filename = device_state.original_filenames.get(device.serial)
+
+        backup_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "backup-id")
+        if not os.path.exists(backup_dir):
+            os.makedirs(backup_dir)
+            print(f"Created backup directory at: {backup_dir}")
+
+        if original_filename:
+            base_name = os.path.splitext(original_filename)[0]
+            backup_filename = f"{hero_name}+{base_name}.xml"
+        else:
+            next_id, _ = get_next_backup_id()
+            backup_filename = f"{hero_name}-id{next_id}_LINE_COCOS_PREF_KEY.xml"
+
+        backup_path = os.path.join(backup_dir, backup_filename)
+
+        source_path = "/data/data/com.linecorp.LGRGS/shared_prefs/_LINE_COCOS_PREF_KEY.xml"
+
+        print(f"Device {device.serial}: === Starting Backup Process ===")
+        print(f"Hero detected: {hero_name}")
+        if original_filename:
+            print(f"Using hero name + original filename: {backup_filename}")
+        print(f"Backup ID: {next_id if not original_filename else 'using original'}")
+        print(f"Backup path: {backup_path}")
+
+        device.shell("su -c 'chmod 777 /data/data/com.linecorp.LGRGS/shared_prefs'")
+        device.shell(f"su -c 'chmod 777 {source_path}'")
+
+        pull_command = f'adb -s {device.serial} pull "{source_path}" "{backup_path}"'
+        result = subprocess.run(
+            pull_command, 
+            shell=True, 
+            stdout=subprocess.PIPE, 
+            stderr=subprocess.PIPE,
+            text=True
+        )
+
+        if result.returncode == 0 and os.path.exists(backup_path):
+            file_size = os.path.getsize(backup_path)
+            print(f"Device {device.serial}: === Backup Successful ===")
+            print(f"Hero: {hero_name}")
+            if original_filename:
+                print(f"Original filename: {original_filename}")
+            print(f"New filename: {backup_filename}")
+            print(f"Backup location: {backup_path}")
+            print(f"File size: {file_size} bytes")
+            return True
+        else:
+            print(f"Device {device.serial}: Backup failed: {result.stderr}")
+            return False
+
+    except Exception as e:
+        print(f"Error during backup: {str(e)}")
+        return False
+
+def backup_failed_game_data(device):
+    try:
+        current_dir = os.path.dirname(os.path.abspath(__file__))
+        random_fail_dir = os.path.join(current_dir, "random-Fail")
+        if not os.path.exists(random_fail_dir):
+            os.makedirs(random_fail_dir)
+            print(f"Created random-Fail folder at: {random_fail_dir}")
+
+        source_path = "/data/data/com.linecorp.LGRGS/shared_prefs/_LINE_COCOS_PREF_KEY.xml"
+        
+        original_filename = device_state.original_filenames.get(device.serial)
+        
+        if original_filename:
+            base_name = os.path.splitext(original_filename)[0]
+            backup_filename = f"{base_name}.xml"
+        else:
+            backup_filename = "(B)Sally.xml"
+            
+        backup_path = os.path.join(random_fail_dir, backup_filename)
+
+        print(f"Device {device.serial}: === Starting Failed Backup Process ===")
+        print(f"Backup path: {backup_path}")
+
+        device.shell("su -c 'chmod 777 /data/data/com.linecorp.LGRGS/shared_prefs'")
+        device.shell(f"su -c 'chmod 777 {source_path}'")
+
+        pull_command = f'adb -s {device.serial} pull "{source_path}" "{backup_path}"'
+        result = subprocess.run(
+            pull_command, 
+            shell=True, 
+            stdout=subprocess.PIPE, 
+            stderr=subprocess.PIPE,
+            text=True
+        )
+
+        if result.returncode == 0 and os.path.exists(backup_path):
+            file_size = os.path.getsize(backup_path)
+            print(f"Device {device.serial}: === Failed Backup Successful ===")
+            print(f"Backup location: {backup_path}")
+            print(f"File size: {file_size} bytes")
+            return True
+        else:
+            print(f"Device {device.serial}: Backup failed: {result.stderr}")
+            return False
+
+    except Exception as e:
+        print(f"Error during failed backup: {str(e)}")
+        return False
+
+def backup_failed_login(device):
+    try:
+        current_dir = os.path.dirname(os.path.abspath(__file__))
+        login_fail_dir = os.path.join(current_dir, "login-fail")
+        if not os.path.exists(login_fail_dir):
+            os.makedirs(login_fail_dir)
+            print(f"Created login-fail folder at: {login_fail_dir}")
+
+        source_path = "/data/data/com.linecorp.LGRGS/shared_prefs/_LINE_COCOS_PREF_KEY.xml"
+        
+        original_filename = device_state.original_filenames.get(device.serial)
+        
+        if original_filename:
+            backup_filename = original_filename
+        else:
+            backup_filename = f"login-fail_{device.serial}.xml"
+            
+        backup_path = os.path.join(login_fail_dir, backup_filename)
+
+        print(f"Device {device.serial}: === Starting Login-Fail Backup Process ===")
+        print(f"Backup path: {backup_path}")
+
+        device.shell("su -c 'chmod 777 /data/data/com.linecorp.LGRGS/shared_prefs'")
+        device.shell(f"su -c 'chmod 777 {source_path}'")
+
+        pull_command = f'adb -s {device.serial} pull "{source_path}" "{backup_path}"'
+        result = subprocess.run(
+            pull_command, 
+            shell=True, 
+            stdout=subprocess.PIPE, 
+            stderr=subprocess.PIPE,
+            text=True
+        )
+
+        if result.returncode == 0 and os.path.exists(backup_path):
+            file_size = os.path.getsize(backup_path)
+            print(f"Device {device.serial}: === Login-Fail Backup Successful ===")
+            print(f"Backup location: {backup_path}")
+            print(f"File size: {file_size} bytes")
+            return True
+        else:
+            print(f"Device {device.serial}: Login-Fail Backup failed: {result.stderr}")
+            return False
+
+    except Exception as e:
+        print(f"Error during login-fail backup: {str(e)}")
+        return False
+
+def process_single_file_for_device(device):
+    try:
+        update_file_queue()
+        
+        if device_state.file_queue.empty():
+            return False
+
+        with device_state.lock:
+            xml_file = device_state.file_queue.get()
+            device_state.processed_files.add(xml_file)
+            device_state.original_filenames[device.serial] = xml_file
+
+        safe_xml_file = sanitize_filename(xml_file)
+        
+        original_file_path = Path(source_folder) / xml_file
+        safe_file_path = Path(source_folder) / safe_xml_file
+        device_specific_temp_file = f"_LINE_COCOS_PREF_KEY_{device.serial}.xml"
+        temp_file_path = Path(source_folder) / device_specific_temp_file
+
+        print(f"Device {device.serial}: === เริ่มประมวลผลไฟล์ ===")
+        print(f"ไฟล์: {xml_file}")
+
+        if not original_file_path.exists():
+            print(f"ไม่พบไฟล์ต้นฉบับ: {original_file_path}")
+            return False
+
+        try:
+            print(f"กำลังประมวลผลไฟล์ {xml_file} สำหรับอุปกรณ์ {device.serial}")
+
+            max_retries = 3
+            success = False
+            
+            for attempt in range(max_retries):
+                try:
+                    with original_file_path.open('rb') as src:
+                        with temp_file_path.open('wb') as dst:
+                            dst.write(src.read())
+                    success = True
+                    print(f"คัดลอกไฟล์สำเร็จ")
+                    break
+                except Exception as e:
+                    if attempt == max_retries - 1:
+                        print(f"ไม่สามารถคัดลอกไฟล์: {str(e)}")
+                        return False
+                    time.sleep(1)
+
+            if not success:
+                print("ไม่สามารถคัดลอกไฟล์หลังจากพยายามหลายครั้ง")
+                return False
+
+            try:
+                original_file_path.unlink()
+            except Exception as e:
+                print(f"ไม่สามารถลบไฟล์ต้นฉบับ: {str(e)}")
+
+            destination_path = "/data/data/com.linecorp.LGRGS/shared_prefs/"
+            
+            enable_root(device)
+            time.sleep(1)
+            
+            try:
+                device.shell(f"rm -f {destination_path}_LINE_COCOS_PREF_KEY.xml")
+                device.shell(f"mkdir -p {destination_path}")
+                device.shell(f"chmod 777 {destination_path}")
+            except Exception as e:
+                print(f"ไม่สามารถเตรียมโฟลเดอร์บนอุปกรณ์: {str(e)}")
+                return False
+            
+            for attempt in range(max_retries):
+                try:
+                    push_command = [
+                        'adb',
+                        '-s', device.serial,
+                        'push',
+                        str(temp_file_path),
+                        f"{destination_path}_LINE_COCOS_PREF_KEY.xml"
+                    ]
+                    
+                    process = subprocess.Popen(
+                        push_command,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        encoding='utf-8'
+                    )
+                    stdout, stderr = process.communicate()
+                    
+                    if process.returncode != 0:
+                        if attempt == max_retries - 1:
+                            print(f"ไม่สามารถส่งไฟล์ไปยังอุปกรณ์: {stderr}")
+                            return False
+                        time.sleep(1)
+                        continue
+                    
+                    print("ส่งไฟล์ไปยังอุปกรณ์สำเร็จ")
+                    break
+                except Exception as e:
+                    if attempt == max_retries - 1:
+                        print(f"เกิดข้อผิดพลาดในการส่งไฟล์: {str(e)}")
+                        return False
+                    time.sleep(1)
+
+            try:
+                device.shell(f"chmod 666 {destination_path}_LINE_COCOS_PREF_KEY.xml")
+            except Exception as e:
+                print(f"ไม่สามารถกำหนดสิทธิ์ไฟล์บนอุปกรณ์: {str(e)}")
+                return False
+            
+            print(f"ส่งไฟล์ {xml_file} ไปยังอุปกรณ์ {device.serial} สำเร็จ")
+            
+            if temp_file_path.exists():
+                try:
+                    temp_file_path.unlink()
+                except Exception:
+                    pass
+            
+            return True
+
+        except Exception as e:
+            print(f"เกิดข้อผิดพลาดในการประมวลผลไฟล์สำหรับอุปกรณ์ {device.serial}: {str(e)}")
+            if temp_file_path.exists():
+                try:
+                    temp_file_path.unlink()
+                except Exception:
+                    pass
+            return False
+
+    except Exception as e:
+        print(f"เกิดข้อผิดพลาดในการประมวลผลไฟล์: {str(e)}")
+        return False
+
+def clear_game_data(device):
+    """ลบข้อมูลเกม"""
+    try:
+        device.shell("pm clear com.linecorp.LGRGS")
+        time.sleep(2)
+        return True
+    except Exception:
+        return False
+
+def check_stopcheck_with_multiple_thresholds(adb_img, device):  # เพิ่ม device parameter
+    """ตรวจสอบ stopcheck.png ด้วย threshold หลายระดับ"""
+    try:
+        thresholds = [0.95, 0.9, 0.85, 0.8]
+        
+        for threshold in thresholds:
+            stopcheck_pos = ImgSearchADB(adb_img, 'img/stopcheck.png', threshold=threshold)
+            if stopcheck_pos:
+                print(f"{Fore.GREEN}[DEVICE {device.serial}] Found stopcheck.png with threshold {threshold}{Style.RESET_ALL}")
+                # เพิ่มการ clear app เมื่อเจอ stopcheck
+                clear_app(device)
+                time.sleep(2)
+                return stopcheck_pos
+        
+        return []
+    except Exception:
+        return []
+
+
+
+def first_loop_process(device):
+    """ขั้นตอนการทำงาน loop แรก"""
+    try:
+        print(f"{Fore.CYAN}[DEVICE {device.serial}] Starting first loop process{Style.RESET_ALL}")
+        
+        # ลบข้อมูลเกมก่อน
+        clear_game_data(device)
+        time.sleep(3)
+        
+        # เปิดแอป
+        device.shell("am force-stop com.linecorp.LGRGS")
+        time.sleep(1)
+        device.shell("am start -n com.linecorp.LGRGS/com.linecorp.common.activity.LineActivity")
+        time.sleep(10)
+        
+        # ตรวจหา test.png
+        test_found = False
+        test_timeout = 60
+        test_start_time = time.time()
+        test_check_count = 0
+        
+        print(f"{Fore.YELLOW}[DEVICE {device.serial}] Looking for test.png...{Style.RESET_ALL}")
+        
+        while time.time() - test_start_time < test_timeout:
+            try:
+                test_check_count += 1
+                
+                cap = device.screencap()
+                image = np.frombuffer(cap, dtype=np.uint8)
+                adb_img = cv2.imdecode(image, cv2.IMREAD_COLOR)
+                
+                # ตรวจสอบ stopcheck.png ก่อน
+                thresholds = [0.95, 0.9, 0.85, 0.8]
+                for threshold in thresholds:
+                    stopcheck_pos = ImgSearchADB(adb_img, 'img/stopcheck.png', threshold=threshold)
+                    if stopcheck_pos:
+                        print(f"{Fore.RED}[DEVICE {device.serial}] Found stopcheck.png!{Style.RESET_ALL}")
+                        clear_app(device)
+                        time.sleep(2)
+                        return "complete"
+                
+                test_pos = ImgSearchADB(adb_img, 'img/test.png')
+                if test_pos:
+                    print(f"{Fore.GREEN}[DEVICE {device.serial}] Found test.png!{Style.RESET_ALL}")
+                    device.shell(f"input tap {test_pos[0][0]} {test_pos[0][1]}")
+                    test_found = True
+                    break
+                
+                if test_check_count % 10 == 0:
+                    print(f"{Fore.YELLOW}[DEVICE {device.serial}] Still searching for test.png... ({test_check_count} attempts){Style.RESET_ALL}")
+                
+                time.sleep(1)
+                
+            except Exception as e:
+                print(f"{Fore.RED}[DEVICE {device.serial}] Error: {str(e)}{Style.RESET_ALL}")
+                continue
+        
+        if not test_found:
+            print(f"{Fore.RED}[DEVICE {device.serial}] test.png not found, restarting{Style.RESET_ALL}")
+            return False
+        
+        # ตรวจหา save.png
+        save_found = False
+        save_timeout = 20
+        save_start_time = time.time()
+        
+        print(f"{Fore.YELLOW}[DEVICE {device.serial}] Looking for save.png...{Style.RESET_ALL}")
+        
+        while time.time() - save_start_time < save_timeout:
+            try:
+                cap = device.screencap()
+                image = np.frombuffer(cap, dtype=np.uint8)
+                adb_img = cv2.imdecode(image, cv2.IMREAD_COLOR)
+                
+                # ตรวจสอบ stopcheck.png ก่อน
+                for threshold in thresholds:
+                    stopcheck_pos = ImgSearchADB(adb_img, 'img/stopcheck.png', threshold=threshold)
+                    if stopcheck_pos:
+                        print(f"{Fore.RED}[DEVICE {device.serial}] Found stopcheck.png!{Style.RESET_ALL}")
+                        clear_app(device)
+                        time.sleep(2)
+                        return "complete"
+                
+                save_pos = ImgSearchADB(adb_img, 'img/save.png')
+                if save_pos:
+                    device.shell(f"input tap {save_pos[0][0]} {save_pos[0][1]}")
+                    save_found = True
+                    print(f"{Fore.GREEN}[DEVICE {device.serial}] Found save.png!{Style.RESET_ALL}")
+                    break
+                    
+                time.sleep(0.5)
+                
+            except Exception as e:
+                print(f"{Fore.RED}[DEVICE {device.serial}] Error: {str(e)}{Style.RESET_ALL}")
+                continue
+        
+        if not save_found:
+            print(f"{Fore.RED}[DEVICE {device.serial}] save.png not found, clearing app{Style.RESET_ALL}")
+            clear_app(device)
+            time.sleep(2)
+            return "restart_from_test"
+        
+        # ลำดับการตรวจสอบรูปภาพ
+        sequence1 = [
+            'refresh.png', 'check.png', 'check-l1.png', 'check-l2.png', 
+            'check-l3.png', 'check-l4.png', 'check-ok.png', 
+            'check-gusetid.png', 'check-gusetid1.png'
+        ]
+        
+        sequence2 = [
+            'check-l1.png', 'check-l2.png', 'check-l3.png', 'check-l4.png',
+            'check-ok1.png', 'check-ok2.png', 'check-ok3.png', 'check-ok4.png'
+        ]
+        
+        print(f"{Fore.YELLOW}[DEVICE {device.serial}] Processing sequence 1...{Style.RESET_ALL}")
+        
+        # ทำงานตาม sequence1
+        for i, img_name in enumerate(sequence1):
+            print(f"{Fore.CYAN}[DEVICE {device.serial}] Looking for {img_name} ({i+1}/{len(sequence1)}){Style.RESET_ALL}")
+            found = False
+            timeout = 30
+            start_time = time.time()
+            
+            while time.time() - start_time < timeout:
+                try:
+                    cap = device.screencap()
+                    image = np.frombuffer(cap, dtype=np.uint8)
+                    adb_img = cv2.imdecode(image, cv2.IMREAD_COLOR)
+                    
+                    # ตรวจสอบ stopcheck.png ก่อน
+                    for threshold in thresholds:
+                        stopcheck_pos = ImgSearchADB(adb_img, 'img/stopcheck.png', threshold=threshold)
+                        if stopcheck_pos:
+                            print(f"{Fore.RED}[DEVICE {device.serial}] Found stopcheck.png!{Style.RESET_ALL}")
+                            clear_app(device)
+                            time.sleep(2)
+                            return "complete"
+                    
+                    pos = ImgSearchADB(adb_img, f'img/{img_name}')
+                    if pos:
+                        device.shell(f"input tap {pos[0][0]} {pos[0][1]}")
+                        found = True
+                        print(f"{Fore.GREEN}[DEVICE {device.serial}] Found {img_name}!{Style.RESET_ALL}")
+                        time.sleep(1)
+                        break
+                        
+                    time.sleep(0.5)
+                except Exception:
+                    continue
+            
+            if not found:
+                print(f"{Fore.YELLOW}[DEVICE {device.serial}] {img_name} not found, continuing...{Style.RESET_ALL}")
+                continue
+        
+        print(f"{Fore.YELLOW}[DEVICE {device.serial}] Processing sequence 2...{Style.RESET_ALL}")
+        
+        # ทำงานตาม sequence2
+        for i, img_name in enumerate(sequence2):
+            print(f"{Fore.CYAN}[DEVICE {device.serial}] Looking for {img_name} ({i+1}/{len(sequence2)}){Style.RESET_ALL}")
+            found = False
+            timeout = 30
+            start_time = time.time()
+            
+            while time.time() - start_time < timeout:
+                try:
+                    cap = device.screencap()
+                    image = np.frombuffer(cap, dtype=np.uint8)
+                    adb_img = cv2.imdecode(image, cv2.IMREAD_COLOR)
+                    
+                    # ตรวจสอบ stopcheck.png ก่อน
+                    for threshold in thresholds:
+                        stopcheck_pos = ImgSearchADB(adb_img, 'img/stopcheck.png', threshold=threshold)
+                        if stopcheck_pos:
+                            print(f"{Fore.RED}[DEVICE {device.serial}] Found stopcheck.png!{Style.RESET_ALL}")
+                            clear_app(device)
+                            time.sleep(2)
+                            return "complete"
+                    
+                    pos = ImgSearchADB(adb_img, f'img/{img_name}')
+                    if pos:
+                        device.shell(f"input tap {pos[0][0]} {pos[0][1]}")
+                        found = True
+                        print(f"{Fore.GREEN}[DEVICE {device.serial}] Found {img_name}!{Style.RESET_ALL}")
+                        time.sleep(1)
+                        break
+                        
+                    time.sleep(0.5)
+                except Exception:
+                    continue
+            
+            if not found:
+                print(f"{Fore.YELLOW}[DEVICE {device.serial}] {img_name} not found, continuing...{Style.RESET_ALL}")
+                continue
+
+        print(f"{Fore.GREEN}[DEVICE {device.serial}] First loop process completed!{Style.RESET_ALL}")
+        clear_app(device)  # เพิ่มการ clear app ตอนจบ
+        time.sleep(2)
+        print(f"{Fore.GREEN}[DEVICE {device.serial}] App cleared after completion{Style.RESET_ALL}")
+        return "complete"
+        
+    except Exception as e:
+        print(f"{Fore.RED}[DEVICE {device.serial}] Error in first loop: {str(e)}{Style.RESET_ALL}")
+        clear_app(device)  # clear app เมื่อเกิด error
+        time.sleep(2)
+        return False
+
+def process_random_gear(device):
+    """ฟังก์ชันจัดการ random-gear พร้อมระบบบันทึกชื่อไฟล์เดิม"""
+    print(f"\n=== เริ่มกระบวนการ random-gear สำหรับอุปกรณ์: {device.serial} ===\n")
+
+    def get_gear_name(img_name):
+        """แปลงชื่อรูปเป็นชื่อ gear ตาม config"""
+        try:
+            with open('config.json', 'r', encoding='utf-8') as f:
+                config = json.load(f)
+                gear_mapping = config.get('gearname', {})
+                return gear_mapping.get(img_name, '')
+        except Exception as e:
+            print(f"Error loading gear mapping: {e}")
+            return ''
+
+    def check_gear_images(adb_img):
+        """ตรวจสอบรูป gear ทั้งหมด"""
+        found_gears = set()
+        for i in range(1, 5):
+            gear_pos = ImgSearchADB(adb_img, f'img/gearimg{i}.png')
+            if gear_pos:
+                gear_name = get_gear_name(f'gearimg{i}')
+                if gear_name:
+                    found_gears.add(gear_name)
+                    print(f"พบ {gear_name} จาก gearimg{i}.png")
+        return found_gears
+
+    def check_stopgear(adb_img):
+        """ตรวจสอบรูป stopgear.png"""
+        stopgear_pos = ImgSearchADB(adb_img, 'img/stopgear.png')
+        return bool(stopgear_pos)
+
+    def get_and_click_channel():
+        """ดึงและคลิกตำแหน่งช่องจาก config"""
+        try:
+            with open('config.json', 'r') as f:
+                config = json.load(f)
+            
+            channels_img_enabled = config.get('channels_img', 0)
+            
+            if channels_img_enabled == 1:
+                print("ใช้การค้นหาตำแหน่งช่องจากรูปภาพ")
+                channel_pos = search_gachaslot_image(device)
+            else:
+                selected_channel = config.get('channel', 'ch2')
+                if 'channels' not in config or selected_channel not in config['channels']:
+                    print("ไม่พบข้อมูลช่องในไฟล์ config")
+                    return False
+
+                channel_pos = config['channels'][selected_channel]
+                print(f"ใช้ช่อง: {selected_channel} ตำแหน่ง: {channel_pos}")
+                
+                if selected_channel in ['ch4', 'ch5']:
+                    device.shell("input swipe 852 316 855 116 600")
+                    time.sleep(1)
+
+            if channel_pos and len(channel_pos) == 2:
+                # คลิก 3 ครั้งเพื่อความแน่นอน
+                for i in range(3):
+                    device.shell(f"input tap {channel_pos[0]} {channel_pos[1]}")
+                    time.sleep(0.5)
+                print(f"คลิกตำแหน่งช่องที่ {channel_pos} สำเร็จ")
+                return True
+            return False
+
+        except Exception as e:
+            print(f"Error in channel selection: {e}")
+            return False
+
+    try:
+        print("\n1. เริ่มค้นหา shopgacha1.png...")
+        retries = 3
+        for attempt in range(retries):
+            cap = device.screencap()
+            image = np.frombuffer(cap, dtype=np.uint8)
+            adb_img = cv2.imdecode(image, cv2.IMREAD_COLOR)
+            
+            if check_stopgear(adb_img):
+                print("พบ stopgear.png - จบการทำงาน")
+                backup_failed_game_data(device)
+                clear_app(device)
+                time.sleep(6)
+                return True
+            
+            shopgacha1_pos = ImgSearchADB(adb_img, 'img/shopgacha1.png')
+            if shopgacha1_pos:
+                print(f"พบ shopgacha1.png ที่ {shopgacha1_pos[0]}")
+                device.shell(f"input tap {shopgacha1_pos[0][0]} {shopgacha1_pos[0][1]}")
+                time.sleep(2)
+                break
+            elif attempt < retries - 1:
+                print(f"ไม่พบ shopgacha1.png (พยายามครั้งที่ {attempt + 1}/{retries})")
+                time.sleep(1)
+
+        print("\n2. รอ waitgacha.png...")
+        max_wait = 30
+        wait_count = 0
+        waitgacha_found = False
+        
+        while wait_count < max_wait:
+            cap = device.screencap()
+            image = np.frombuffer(cap, dtype=np.uint8)
+            adb_img = cv2.imdecode(image, cv2.IMREAD_COLOR)
+            
+            waitgacha_pos = ImgSearchADB(adb_img, 'img/waitgacha.png')
+            if waitgacha_pos:
+                print("พบ waitgacha.png - เริ่มตรวจสอบ fixnewgacha.png")
+                waitgacha_found = True
+                break
+            
+            if check_stopgear(adb_img):
+                print("พบ stopgear.png - จบการทำงาน")
+                backup_failed_game_data(device)
+                clear_app(device)
+                time.sleep(6)
+                return True
+                
+            wait_count += 1
+            if wait_count % 5 == 0:
+                print(f"ยังไม่พบ waitgacha.png ({wait_count}/{max_wait})")
+            time.sleep(1)
+
+        if waitgacha_found:
+            print("\n3. ตรวจสอบ fixnewgacha.png เป็นเวลา 10 วินาที...")
+            start_time = time.time()
+            while time.time() - start_time < 10:
+                cap = device.screencap()
+                image = np.frombuffer(cap, dtype=np.uint8)
+                adb_img = cv2.imdecode(image, cv2.IMREAD_COLOR)
+                
+                fixnewgacha_pos = ImgSearchADB(adb_img, 'img/fixnewgacha.png')
+                if fixnewgacha_pos:
+                    print(f"พบและคลิก fixnewgacha.png ที่ {fixnewgacha_pos[0]}")
+                    device.shell(f"input tap {fixnewgacha_pos[0][0]} {fixnewgacha_pos[0][1]}")
+                    time.sleep(2)
+                    break
+                time.sleep(0.5)
+
+        print("\n4. ค้นหาและคลิก gear1.png...")
+        gear1_found = False
+        max_retries = 5
+        retry_count = 0
+        
+        while retry_count < max_retries and not gear1_found:
+            cap = device.screencap()
+            image = np.frombuffer(cap, dtype=np.uint8)
+            adb_img = cv2.imdecode(image, cv2.IMREAD_COLOR)
+            
+            if check_stopgear(adb_img):
+                print("พบ stopgear.png - จบการทำงาน")
+                backup_failed_game_data(device)
+                clear_app(device)
+                time.sleep(6)
+                return True
+            
+            gear1_pos = ImgSearchADB(adb_img, 'img/gear1.png')
+            if gear1_pos:
+                print(f"พบ gear1.png ที่ {gear1_pos[0]}")
+                # คลิก 2 ครั้งเพื่อความแน่นอน
+                for _ in range(2):
+                    device.shell(f"input tap {gear1_pos[0][0]} {gear1_pos[0][1]}")
+                    time.sleep(0.5)
+                gear1_found = True
+                break
+            
+            retry_count += 1
+            if retry_count < max_retries:
+                print(f"ไม่พบ gear1.png (พยายามครั้งที่ {retry_count}/{max_retries})")
+                time.sleep(1)
+
+        print("\n5. เลือกช่อง...")
+        if not get_and_click_channel():
+            print("ไม่สามารถคลิกช่องได้ ใช้การกดตามลำดับ gear ตามปกติ")
+
+        print("\n6. กดปุ่ม gear2-4...")
+        for gear_num in range(2, 5):  # เริ่มจาก gear2 เพราะ gear1 กดไปแล้ว
+            retry_count = 0
+            max_retries = 5
+            
+            while retry_count < max_retries:
+                cap = device.screencap()
+                image = np.frombuffer(cap, dtype=np.uint8)
+                adb_img = cv2.imdecode(image, cv2.IMREAD_COLOR)
+                
+                if check_stopgear(adb_img):
+                    print("พบ stopgear.png - จบการทำงาน")
+                    backup_failed_game_data(device)
+                    clear_app(device)
+                    time.sleep(6)
+                    return True
+                
+                gear_pos = ImgSearchADB(adb_img, f'img/gear{gear_num}.png')
+                if gear_pos:
+                    print(f"พบ gear{gear_num}.png ที่ {gear_pos[0]}")
+                    for _ in range(2):
+                        device.shell(f"input tap {gear_pos[0][0]} {gear_pos[0][1]}")
+                        time.sleep(0.5)
+                    break
+                
+                retry_count += 1
+                if retry_count < max_retries:
+                    print(f"ไม่พบ gear{gear_num}.png (พยายามครั้งที่ {retry_count}/{max_retries})")
+                    time.sleep(1)
+            
+            time.sleep(1)
+
+        print("\n7. เริ่ม Loop2 (gear5-7)...")
+        while True:
+            found_stoploop2 = False
+            for gear_num in range(5, 8):
+                cap = device.screencap()
+                image = np.frombuffer(cap, dtype=np.uint8)
+                adb_img = cv2.imdecode(image, cv2.IMREAD_COLOR)
+                
+                if check_stopgear(adb_img):
+                    print("พบ stopgear.png - จบการทำงาน")
+                    backup_failed_game_data(device)
+                    clear_app(device)
+                    time.sleep(6)
+                    return True
+                
+                stoploop2_pos = ImgSearchADB(adb_img, 'img/stoploop2.png')
+                if stoploop2_pos:
+                    print("พบ stoploop2.png")
+                    found_stoploop2 = True
+                    break
+                
+                gear_pos = ImgSearchADB(adb_img, f'img/gear{gear_num}.png')
+                if gear_pos:
+                    print(f"พบและคลิก gear{gear_num}.png")
+                    device.shell(f"input tap {gear_pos[0][0]} {gear_pos[0][1]}")
+                    time.sleep(1)
+            
+            if found_stoploop2:
+                break
+
+        print("\n8. ดำเนินการขั้นตอนสุดท้าย...")
+        final_sequence = ['stoploop1.png', 'checkgear1.png', 'checkgear2.png', 'checkgear3.png']
+        for img in final_sequence:
+            retry_count = 0
+            max_retries = 5
+            
+            while retry_count < max_retries:
+                cap = device.screencap()
+                image = np.frombuffer(cap, dtype=np.uint8)
+                adb_img = cv2.imdecode(image, cv2.IMREAD_COLOR)
+                
+                if check_stopgear(adb_img):
+                    print("พบ stopgear.png - จบการทำงาน")
+                    backup_failed_game_data(device)
+                    clear_app(device)
+                    time.sleep(6)
+                    return True
+                
+                pos = ImgSearchADB(adb_img, f'img/{img}')
+                if pos:
+                    print(f"พบและคลิก {img}")
+                    device.shell(f"input tap {pos[0][0]} {pos[0][1]}")
+                    time.sleep(1)
+                    break
+                
+                retry_count += 1
+                if retry_count < max_retries:
+                    print(f"ไม่พบ {img} (พยายามครั้งที่ {retry_count}/{max_retries})")
+                    time.sleep(1)
+
+        print("\n9. เริ่มตรวจสอบ gear...")
+        all_found_gears = set()
+        
+        cap = device.screencap()
+        image = np.frombuffer(cap, dtype=np.uint8)
+        adb_img = cv2.imdecode(image, cv2.IMREAD_COLOR)
+        
+        if check_stopgear(adb_img):
+            print("พบ stopgear.png - จบการทำงาน")
+            backup_failed_game_data(device)
+            clear_app(device)
+            time.sleep(6)
+            return True
+        
+        print("รอบที่ 1: ตรวจสอบโดยตรง")
+        all_found_gears.update(check_gear_images(adb_img))
+        time.sleep(5)
+        
+        weapons1_pos = ImgSearchADB(adb_img, 'img/weapons1.png')
+        if weapons1_pos:
+            print("\nรอบที่ 2: ตรวจสอบหลังกด weapons1.png")
+            device.shell(f"input tap {weapons1_pos[0][0]} {weapons1_pos[0][1]}")
+            time.sleep(2)
+            
+            cap = device.screencap()
+            image = np.frombuffer(cap, dtype=np.uint8)
+            adb_img = cv2.imdecode(image, cv2.IMREAD_COLOR)
+            
+            if check_stopgear(adb_img):
+                print("พบ stopgear.png - จบการทำงาน")
+                backup_failed_game_data(device)
+                clear_app(device)
+                time.sleep(6)
+                return True
+            
+            all_found_gears.update(check_gear_images(adb_img))
+            time.sleep(5)
+        
+        weapons2_pos = ImgSearchADB(adb_img, 'img/weapons2.png')
+        if weapons2_pos:
+            print("\nรอบที่ 3: ตรวจสอบหลังกด weapons2.png")
+            device.shell(f"input tap {weapons2_pos[0][0]} {weapons2_pos[0][1]}")
+            time.sleep(2)
+            
+            cap = device.screencap()
+            image = np.frombuffer(cap, dtype=np.uint8)
+            adb_img = cv2.imdecode(image, cv2.IMREAD_COLOR)
+            
+            if check_stopgear(adb_img):
+                print("พบ stopgear.png - จบการทำงาน")
+                backup_failed_game_data(device)
+                clear_app(device)
+                time.sleep(6)
+                return True
+            
+            all_found_gears.update(check_gear_images(adb_img))
+            time.sleep(5)
+
+        print("\n10. เริ่มการ backup...")
+        if all_found_gears:
+            original_filename = device_state.original_filenames.get(device.serial)
+            
+            if original_filename:
+                base_name, ext = os.path.splitext(original_filename)
+                if len(all_found_gears) > 1:
+                    gear_prefix = "+".join(sorted(all_found_gears))
+                else:
+                    gear_prefix = next(iter(all_found_gears))
+                filename = f"{gear_prefix}+{base_name}{ext}"
+            else:
+                if len(all_found_gears) > 1:
+                    filename = "+".join(sorted(all_found_gears))
+                else:
+                    filename = next(iter(all_found_gears))
+                filename += "_LINE_COCOS_PREF_KEY.xml"
+            
+            print(f"พบ gear ทั้งหมด: {', '.join(all_found_gears)}")
+            print(f"ชื่อไฟล์ที่จะ backup: {filename}")
+            
+            backup_dir = "backup-id"
+            if not os.path.exists(backup_dir):
+                os.makedirs(backup_dir)
+                print(f"สร้างโฟลเดอร์ backup-id")
+            
+            source_path = "/data/data/com.linecorp.LGRGS/shared_prefs/_LINE_COCOS_PREF_KEY.xml"
+            backup_path = os.path.join(backup_dir, filename)
+            
+            device.shell("su -c 'chmod 777 /data/data/com.linecorp.LGRGS/shared_prefs'")
+            device.shell(f"su -c 'chmod 777 {source_path}'")
+            
+            result = subprocess.run(['adb', '-s', device.serial, 'pull', source_path, backup_path],
+                                 capture_output=True, text=True)
+            
+            if result.returncode == 0:
+                print(f"Backup สำเร็จ: {backup_path}")
+            else:
+                print(f"Backup ล้มเหลว: {result.stderr}")
+                backup_failed_game_data(device)
+        else:
+            print("ไม่พบ gear ใดๆ - ทำการ backup ไปที่ random-Fail")
+            backup_failed_game_data(device)
+
+        print("\n11. เสร็จสิ้นกระบวนการ - ทำการ clear app")
+        clear_app(device)
+        time.sleep(6)
+        return True
+
+    except Exception as e:
+        print(f"\nเกิดข้อผิดพลาดในกระบวนการ random-gear: {e}")
+        clear_app(device)
+        time.sleep(6)
+        return False
+
+
+
+def process_single_device(device):
+    # Initialize device state
+    device_first_loop = False
+    network_monitor = NetworkMonitor()
+    
+    def load_feature_config():
+        try:
+            with open('config.json', 'r', encoding='utf-8') as f:
+                config = json.load(f)
+            return config
+        except Exception as e:
+            print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Error loading config: {e}")
+            return {
+                'loop1': 1,
+                '7day': 0, 
+                'shopgacha': 0,
+                'swap_shop': 1,
+                'box_settings': {'first_round': 1, 'second_round': 1},
+                'random-gear': 0
+            }
+
+    def log_status(message, level="INFO"):
+        timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        print(f"[{timestamp}] [{level}] Device {device.serial}: {message}")
+
+    def cleanup_resources():
+        gc.collect()
+
+    def check_device_connection():
+        try:
+            device.shell("echo 'test connection'")
+            return True
+        except:
+            log_status("Lost connection, attempting to reconnect...", "WARNING")
+            try:
+                subprocess.run(["adb", "connect", device.serial])
+                time.sleep(2)
+                device.shell("echo 'test connection'")
+                log_status("Reconnection successful")
+                return True
+            except:
+                log_status("Reconnection failed", "ERROR")
+                return False
+
+    while True:
+        try:
+            log_status("=== Device Status ===")
+            
+            # Load all feature configurations
+            config = load_feature_config()
+            first_loop_enabled = config.get('loop1', 1)
+            seven_day_enabled = config.get('7day', 0) 
+            swap_shop_enabled = config.get('swap_shop', 0)
+            shopgacha_enabled = config.get('shopgacha', 0)
+            random_gear_enabled = config.get('random-gear', 0)
+
+            log_status(f"""Feature Status:
+            First Loop: {'Enabled' if first_loop_enabled else 'Disabled'}
+            7 Day: {'Enabled' if seven_day_enabled else 'Disabled'}
+            Swap Shop: {'Enabled' if swap_shop_enabled else 'Disabled'} 
+            Shop Gacha: {'Enabled' if shopgacha_enabled else 'Disabled'}
+            Random Gear: {'Enabled' if random_gear_enabled else 'Disabled'}
+            """)
+
+            # Check for first loop requirement
+            if not device_first_loop and first_loop_enabled:
+                log_status("Starting first loop process")
+                
+                while True:
+                    result = first_loop_process(device)
+                    if result == "complete":
+                        device_first_loop = True
+                        log_status("First loop completed successfully!")
+                        break
+                    elif result == "restart_from_test":
+                        log_status("Restarting from test.png", "WARNING")
+                        continue
+                    else:
+                        log_status("First loop failed, retrying in 5 seconds...", "ERROR")
+                        time.sleep(5)
+                        continue
+            
+            # Skip first loop if disabled
+            elif not device_first_loop and not first_loop_enabled:
+                log_status("First loop is disabled, skipping...")
+                device_first_loop = True
+
+            # Check for XML files
+            if not has_xml_files():
+                log_status("No XML files available, waiting...")
+                time.sleep(5)
+                continue
+
+            # Process XML file
+            if process_single_file_for_device(device):
+                log_status("Starting login process")
+                
+                login_result = main_login(device)
+                
+                if login_result == "restart":
+                    log_status("Found fixid 3 times, backing up to login-fail", "WARNING")
+                    if backup_failed_login(device):
+                        log_status("Backup to login-fail successful")
+                    else:
+                        log_status("Backup to login-fail failed", "ERROR")
+                    
+                    cleanup_resources()
+                    clear_app(device)
+                    time.sleep(6)
+                    continue
+                    
+                elif login_result == "normal_complete":
+                    # Execute features in sequence with random-gear check
+                    
+                    # Random Gear process
+                    if random_gear_enabled:
+                        log_status("Starting random-gear process")
+                        if process_random_gear(device):
+                            log_status("Random gear process completed successfully")
+                            cleanup_resources()
+                            continue
+                        else:
+                            log_status("Random gear process failed", "ERROR")
+                    
+                    # 7-day process
+                    if seven_day_enabled:
+                        log_status("Starting 7-day process")
+                        func_7day(device)
+                        time.sleep(1)
+                    else:
+                        log_status("Skipping 7-day process (disabled)")
+                    
+                    # Box process
+                    log_status("Starting box process")
+                    main_box(device)
+                    time.sleep(1)
+                    
+                    # Shop gacha process
+                    if shopgacha_enabled:
+                        log_status("Starting shop gacha process")
+                        process_shopgacha(device)
+                        time.sleep(1)
+                    else:
+                        log_status("Skipping shop gacha process (disabled)")
+                    
+                    # Swap shop process
+                    if swap_shop_enabled:
+                        log_status("Starting swap shop process")
+                        process_swap_shop(device)
+                        time.sleep(1)
+                    else:
+                        log_status("Skipping swap shop process (disabled)")
+                    
+                    # Final backup if random-gear was not executed
+                    if not random_gear_enabled:
+                        log_status("Performing backup to random-Fail")
+                        if backup_failed_game_data(device):
+                            log_status("Backup to random-Fail successful")
+                        else:
+                            log_status("Backup to random-Fail failed", "ERROR")
+                    
+                    clear_app(device)
+                    cleanup_resources()
+                    continue
+
+            else:
+                log_status("File processing failed, retrying in 5 seconds...", "WARNING")
+                time.sleep(5)
+            
+            # Periodic status update
+            if time.time() % 30 < 1:
+                log_status("Regular status check - System running normally")
+                cleanup_resources()
+
+        except Exception as e:
+            log_status(f"Process error: {str(e)}", "ERROR")
+            log_status("Retrying in 5 seconds...", "WARNING")
+            time.sleep(5)
+            
+            if not check_device_connection():
+                log_status("Device connection check failed, waiting...", "WARNING")
+                time.sleep(5)
+                continue
+
+            cleanup_resources()
+
+
+
+def Main():
+    print("เริ่มต้นโปรแกรม Line Ranger Auto Bot...")
+    
+    if not check_adb_available():
+        print("ไม่สามารถตั้งค่า ADB ได้")
+        input("กด Enter เพื่อออกจากโปรแกรม...")
+        return
+    
+    while True:
+        try:
+            adb, devices = connect_to_mumu()
+            
+            if not devices:
+                print("ไม่พบอุปกรณ์ที่เชื่อมต่อ กำลังลองเชื่อมต่อใหม่...")
+                time.sleep(5)
+                continue
+            
+            if isinstance(devices, list):
+                print(f"พบอุปกรณ์: {[device.serial for device in devices]}")
+                device_list = devices
+            else:
+                print(f"พบอุปกรณ์: {devices.serial}")
+                device_list = [devices]
+            
+            stop_event = Event()
+            
+            def check_fixnet_for_device(device):
+                while not stop_event.is_set():
+                    try:
+                        cap = device.screencap()
+                        image = np.frombuffer(cap, dtype=np.uint8)
+                        adb_img = cv2.imdecode(image, cv2.IMREAD_COLOR)
+                        
+                        fixnet_pos = ImgSearchADB(adb_img, 'img/fixnet.png')
+                        if fixnet_pos:
+                            print(f"พบปัญหาการเชื่อมต่อ (fixnet.png) บนอุปกรณ์ {device.serial}")
+                            device.shell(f"input tap {fixnet_pos[0][0]} {fixnet_pos[0][1]}")
+                            time.sleep(1)
+                    except Exception as e:
+                        print(f"เกิดข้อผิดพลาดในการตรวจสอบ fixnet.png บนอุปกรณ์ {device.serial}: {e}")
+                    time.sleep(2)
+            
+            threads = []
+            network_threads = []
+            
+            for device in device_list:
+                main_thread = Thread(target=process_single_device, args=(device,))
+                main_thread.daemon = True
+                main_thread.start()
+                threads.append(main_thread)
+                
+                network_thread = Thread(target=check_fixnet_for_device, args=(device,))
+                network_thread.daemon = True
+                network_thread.start()
+                network_threads.append(network_thread)
+            
+            try:
+                for thread in threads:
+                    thread.join()
+            except KeyboardInterrupt:
+                print("ได้รับสัญญาณหยุดการทำงาน กำลังปิดโปรแกรม...")
+                stop_event.set()
+                
+                for thread in network_threads:
+                    thread.join(timeout=2)
+                break
+            except Exception as e:
+                print(f"เกิดข้อผิดพลาดในการทำงาน: {e}")
+                stop_event.set()
+                
+                for thread in network_threads:
+                    thread.join(timeout=2)
+                
+                print("กำลังเริ่มต้นใหม่...")
+                time.sleep(5)
+                continue
+
+        except KeyboardInterrupt:
+            print("กำลังปิดโปรแกรม...")
+            break
+        except Exception as e:
+            print(f"เกิดข้อผิดพลาดในการทำงาน: {e}")
+            print("กำลังเริ่มต้นใหม่...")
+            time.sleep(5)
+
+if __name__ == '__main__':
+    Main()
